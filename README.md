@@ -130,6 +130,7 @@ curl -s -X POST http://127.0.0.1:8000/generate -H "Content-Type: application/jso
 - `GET /health`, `POST /generate` (`stream: false` → JSON, `stream: true` → SSE `token`/`done`/`error`).
 - Один воркер, один `Runtime`, запросы сериализуются блокировкой (health отвечает и во время генерации); только greedy; без auth/TLS/CORS — для localhost/за reverse proxy.
 - Тесты: `python -m pytest server/test_http.py -q` (mock-тесты без модели + реальные, если есть веса).
+- **Батчевый вариант — `server/batched_server.py`:** очередь → воркер собирает до 8 запросов (`--batch-size`, `--max-wait-ms`) → `run_schedule_svc` с политикой `refill` (`chunk_size=0`, `admit_order=longest`) + prefix-KV-кэш; только JSON (`stream=true` → 400), лимиты `max_S=192`/`cap=224`, очередь 64. На 8 одновременных запросах: throughput **×4.9–7.2** к последовательному серверу (27–33 против 5–6 ток/с на 6–12 потоках с prefix), TTFT p50 0,9–1,3 с против 10–17 с. Подробности/замеры — `server/BATCHED.md`, тесты — `python -m pytest server/test_batched.py -q`.
 
 ## Docker
 
@@ -166,8 +167,8 @@ lut-bitnet/
 
 ## Дорожная карта
 
-- Сделано: Linux x86-64 порт ядра и сервиса + CI/Docker, HTTP/SSE-сервер, bf16-KV, 4-полосный батч B≤4, политика `refill`, длинный контекст до S=2048, упаковка v0.1.0 (`pip install -e .`, Docker), исследование `lm_head` (DRAM-bound; опциональный int8-режим).
-- Осталось: ARM/GPU-порты, HTTP с батчингом/очередью, GPU-ready QAT SmolLM2-135M → ternary и валидация сертифицированного слоя на GPU/ARM (скрипты — в исследовательском репозитории).
+- Сделано: Linux x86-64 порт ядра и сервиса + CI/Docker, HTTP/SSE-сервер и батчевый HTTP-сервер, bf16-KV, 4-полосный батч B≤4, политика `refill`, длинный контекст до S=2048, упаковка v0.1.0 (`pip install -e .`, Docker), исследование `lm_head` (DRAM-bound; опциональный int8-режим).
+- Осталось: ARM/GPU-порты, GPU-ready QAT SmolLM2-135M → ternary и валидация сертифицированного слоя на GPU/ARM (скрипты — в исследовательском репозитории); real-time streaming в батчевом сервере.
 
 ## Лицензия
 

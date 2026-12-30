@@ -1,0 +1,334 @@
+# Батчевый HTTP-сервер lut-bitnet (`server/batched_server.py`)
+
+Сервер с батчингом конкурентных запросов поверх сервисного движка `service/SvcEngine`
+и планировщика `service/run_schedule_svc`. Только стандартная библиотека Python
+(`ThreadingHTTPServer`, `threading`, `json`), без FastAPI/Flask и новых зависимостей.
+Один процесс = одна загруженная модель BitNet-2B4T, жадная (greedy) генерация.
+
+Отличие от `server/http_server.py`: там один `Runtime` и все `/generate` сериализуются
+`threading.Lock` (один запрос за раз, без батчинга). Здесь HTTP-обработчики только
+валидируют запросы и складывают их в очередь; один фоновый воркер собирает до
+`--batch-size` запросов (или ждёт `--max-wait-ms`) и считает их одним вызовом
+`run_schedule_svc(..., policy="refill", chunk_size=0, admit_order="longest")`.
+
+## Архитектура
+
+```
+HTTP handler (ThreadingHTTPServer, поток на соединение)
+  POST /generate
+    -> parse_generate_request() (переиспользуется server/http_server.py)
+    -> stream=true ? 400 : дальше
+    -> tokenizer.encode(prompt, add_special_tokens=False).ids
+       + [128000] если add_bos=true
+    -> проверки: len(ids) <= max_S (192), len(ids)+max_new_tokens+1 <= cap (224)
+    -> BatchedApp.submit(): очередь deque под Condition (лимит max_queue=64)
+       -> ждёт threading.Event своего запроса
+  GET /health -> читает queue/busy_batch под тем же Condition, не ждёт батч
+
+Фоновый воркер (один поток, daemon):
+  _collect_batch(): первый запрос из очереди + добор до batch_size
+                    (ждёт не дольше max_wait_ms); при stop() не начинает новый батч
+  _process_batch():
+    run_schedule_svc(engine, prompts_ids, Gs,
+                     policy=refill, batch_cap=batch_size, chunk_size=0,
+                     nthreads=threads, cache=PrefixKVCache, eos=128001,
+                     admit_order=longest)
+    -> строки requests по idx раскладываются по запросам батча
+    -> tokenizer.decode(gen, skip_special_tokens=True)
+    -> result / error + Event.set()
+  ошибка планировщика -> 500 всем запросам батча, воркер продолжает работу
+
+Остановка (Ctrl+C / server_close):
+  app.stop(): stopping=True, ожидающие в очереди получают 503,
+  воркер дожидается окончания текущего батча и выходит, engine.close() (если есть).
+```
+
+Движок: `SvcEngine(max_S=192, max_slots=8, cap=224, kv_dtype=fp32|bf16)` создаётся один
+раз при старте. KV-пул: fp32 0.1536 МБ/токен (8 слотов × 224 токена = 262.5 МиБ),
+bf16 0.0768 МБ/токен (131.25 МиБ). `PrefixKVCache` (блоки по 16 токенов, LRU) по
+умолчанию на 64 блока (fp32 ~157 МБ, bf16 ~79 МБ), `--cache-blocks 0` отключает кэш.
+`--prefix-len 32` прогревает общий ChatML-префикс (`chat_prefix_ids`) в кэше в двух
+вариантах: без BOS (`pref[:N]`) и с BOS (`[128000] + pref[:N-1]`), потому что при
+`add_bos=true` (по умолчанию) запрос начинается с BOS 128000. Для запросов, текст которых
+начинается с этого ChatML-префикса, prefill сокращается на N токенов.
+
+## Запуск
+
+```bat
+:: из корня репозитория; DLL ядра и сервиса собираются build.py / service.py build
+set LUT_BITNET_MODEL_DIR=D:\projects\_other_\ai-research\models\_cache\bitnet-2b4t
+python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
+  --batch-size 8 --max-wait-ms 40
+```
+
+| Аргумент | По умолчанию | Смысл |
+|---|---|---|
+| `--host` | `127.0.0.1` | адрес прослушивания |
+| `--port` | `8000` | порт |
+| `--threads` | `6` | потоки OpenMP на батч/батч-шаг (1..16; 6 или 12 рекомендуется) |
+| `--batch-size` | `8` | максимум запросов в батче (1..8, ≤ `SvcEngine.max_slots`) |
+| `--max-wait-ms` | `40` | сколько ждать добора батча после первого запроса (0 = не ждать) |
+| `--model-dir` | env `LUT_BITNET_MODEL_DIR` или `models/_cache/bitnet-2b4t` | каталог модели |
+| `--kv-dtype` | `fp32` | тип KV: `fp32` (бит-в-бит с эталоном) или `bf16` (в 2 раза меньше KV) |
+| `--max-new-tokens-limit` | `256` | верхняя граница `max_new_tokens` (дополнительно ограничена `cap`) |
+| `--max-queue` | `64` | максимум ожидающих запросов (без учёта активного батча); сверху — 503 |
+| `--policy` | `refill` | политика планировщика: `refill`, `static`, `continuous`, `decode-priority` |
+| `--admit-order` | `longest` | порядок допуска: `longest` (LPT по `max_new_tokens`) или `fifo` |
+| `--cache-blocks` | `64` | ёмкость `PrefixKVCache` в блоках по 16 токенов (0 = без кэша) |
+| `--prefix-len` | `0` | длина прогреваемого ChatML-префикса, 0..48 (0 = не греть; нужен кэш) |
+
+Логи пишутся в stderr: `[batched] batch B=8 gen_tokens=[...] wall=...ms`,
+`[batched] 127.0.0.1 - "POST /generate" 200  123.4ms`.
+
+## API
+
+### `GET /health`
+
+Не ждёт генерацию; отвечает во время работы батча.
+
+```json
+{"status": "ok", "batched": true, "threads": 6, "model": "bitnet-2b4t",
+ "version": "1.0", "queue": 0, "busy_batch": 0}
+```
+
+`queue` — число ожидающих запросов в очереди; `busy_batch` — размер батча, который
+сейчас обрабатывается воркером (0, если воркер простаивает).
+
+### `POST /generate`
+
+Тело — JSON-объект (максимум 1 МиБ, иначе `413`):
+
+```json
+{"prompt": "The capital of France is", "max_new_tokens": 32, "add_bos": true}
+```
+
+| Поле | Тип | По умолчанию | Ограничения |
+|---|---|---|---|
+| `prompt` | string | — | обязателен, не пустой и не из одних пробелов |
+| `max_new_tokens` | int | `32` | `1..--max-new-tokens-limit`; `len(prompt_ids)+max_new_tokens+1 <= 224` |
+| `add_bos` | bool | `true` | добавить BOS 128000 в начало токенов (как `Runtime.generate`) |
+| `stream` | bool | `false` | `true` → `400` (см. «Потоковый режим») |
+
+Ответ `200 application/json`:
+
+```json
+{
+  "text": " Paris. Paris is a city ...",
+  "token_ids": [12366, 13, 12366, 374, ...],
+  "prompt_tokens": 6,
+  "ms": 6047.2,
+  "ms_per_token": 302.36,
+  "tokens_per_s": 3.307,
+  "stop_reason": "length",
+  "batch_size": 8,
+  "ttft_ms": 1078.9
+}
+```
+
+| Поле | Смысл |
+|---|---|
+| `text` | декодированный текст `tokenizer.decode(token_ids, skip_special_tokens=True)` |
+| `token_ids` | сгенерированные токены (greedy, argmax) |
+| `prompt_tokens` | число токенов промпта, включая BOS, если `add_bos=true` |
+| `ms` | end-to-end время запроса от постановки в очередь (`BatchedApp.submit`) до готовности батча: включает ожидание в очереди, ожидание слота/добора батча и генерацию |
+| `ms_per_token` | `ms / len(token_ids)` |
+| `tokens_per_s` | `len(token_ids) / (ms / 1000)` (эффективная скорость запроса с учётом ожидания; не путать с суммарным throughput сервера) |
+| `stop_reason` | `eos`, если последний токен == 128001, иначе `length` |
+| `batch_size` | сколько запросов было в батче, в котором обработан этот запрос (1..`--batch-size`) |
+| `ttft_ms` | от постановки в очередь до первого токена (включая очередь и ожидание в планировщике; время слота/добора тоже входит) |
+
+`ms` здесь — пользовательская latency (включая очередь), в отличие от `http_server.py`,
+где `ms` — только время `Runtime.generate` без ожидания блокировки. Поля `ttft_ms`
+в `http_server.py` нет.
+
+### Коды ошибок
+
+| Код | Когда | Тело |
+|---|---|---|
+| `400` | некорректный JSON/типы/пустой `prompt`/`max_new_tokens` вне `1..limit`; `stream=true`; промпт длиннее `max_S=192` (с BOS); `len(prompt_ids)+max_new_tokens+1 > cap=224`; нет/невалиден `Content-Length` | `{"error": "..."}` |
+| `404` | неизвестный путь | `{"error": "not found"}` |
+| `405` | известный путь с неподдерживаемым методом; заголовок `Allow` | `{"error": "method not allowed"}` |
+| `413` | `Content-Length` > 1 МиБ | `{"error": "..."}` |
+| `500` | ошибка планировщика/движка в батче (всем запросам батча) | `{"error": "Type: message"}` |
+| `503` | очередь заполнена (`--max-queue`) — с `Retry-After: 1`; или сервер останавливается | `{"error": "..."}` |
+
+### Потоковый режим
+
+`stream=true` возвращает `400` с подсказкой использовать `server/http_server.py`.
+Батчевый сервер не отдаёт токены в реальном времени: запросы копятся, затем весь батч
+считается `run_schedule_svc`, и только после этого каждый обработчик получает свой
+готовый результат и отправляет один JSON. Выдавать это за SSE/real-time было бы нечестно;
+для настоящего стрима используйте `http_server.py` (там SSE `token`/`done`/`error`).
+
+## Согласованность с `Runtime.generate`
+
+Токенизация: `tokenizer.encode(prompt, add_special_tokens=False).ids`; при `add_bos=true`
+в начало добавляется `128000` — это в точности совпадает с `Runtime.encode(prompt,
+add_bos=True)` (проверено на промптах тестов). Декодирование текста:
+`tokenizer.decode(ids, skip_special_tokens=True)`. Greedy-токены сервисного движка
+(`SvcEngine` + `run_schedule_svc`) совпадают с `Runtime.generate` на тестовых промптах
+(оба значения `add_bos`), см. `test_real_greedy_matches_runtime`. Префикс-кэш и батчевый
+decode сервиса бит-в-бит с одиночным `B=1` (см. `service/selftest.py` / `service/SCHEDULER.md`).
+При `bf16` KV результат не обязан быть бит-в-бит с fp32 (см. `service/BF16_KV.md`).
+
+## Замеры
+
+Скрипт: `server/bench_batched.py` (запускает серверы в отдельных процессах, шлёт 8
+одновременных запросов, `max_new_tokens` 16..24, разные длины промптов; 2 повторных
+прогона с парным чередованием порядка `sequential`/`batched`; `Load` — загрузка хоста
+`LoadSampler` 0.1 с). Подробные результаты — `server/bench_results.json`.
+
+- `sequential`: `server/http_server.py` (`Runtime.generate`, B=1, запросы сериализуются);
+  каждый запрос шёл с `stream=true`, TTFT измерен клиентом по первому SSE `token`.
+- `batched`: `server/batched_server.py` (`--batch-size 8 --max-wait-ms 40 --policy refill
+  --admit-order longest`, fp32 KV); TTFT — поле `ttft_ms` ответа.
+- `prefix`: 8 промптов с общим 32-токенным ChatML-префиксом (с BOS), кэш прогрет
+  (`--prefix-len 32`, `--cache-blocks 64`).
+- `noprefix`: 8 разных вопросов без общего префикса (кэш включён, но без прогрева).
+- `wall` — от старта всех запросов до последнего ответа; `tok/s` = суммарные
+  сгенерированные токены / wall; `lat p50` и `TTFT p50` — по 8 запросам, мс;
+  `RSS peak` — пик working set процесса сервера (MB, Windows).
+
+Каждый прогон — 8 запросов, 160 сгенерированных токенов (Gs `[16,24,20,18,22,16,24,20]`).
+В скобках — значения двух повторных прогонов (r0, r1); в колонках throughput/latency/TTFT —
+медиана двух прогонов (для latency/TTFT — p50 по 8 запросам внутри прогона, затем медиана).
+Батчевый сервер во всех прогонах собрал все 8 запросов в один батч (`batch_size=8` у всех
+8 ответов, `batch_sizes` в JSON — `[8,8,8,8,8,8,8,8]`).
+
+| Сценарий | Потоки | Сервер | Wall, с (r0/r1) | tok/s (медиана; r0/r1) | Latency p50, мс | TTFT p50, мс | Батч | RSS peak, МБ | Load %, r0/r1 |
+|---|---|---|---|---|---|---|---|---|---|
+| prefix (общий ChatML-префикс, кэш прогрет) | 6 | sequential (`http_server.py`) | 28.76 / 28.54 | 5.58 (5.56 / 5.61) | 15464 | 14141 | — | 1121 | 66 / 61 |
+| prefix | 6 | **batched** (`refill`+`longest`) | **5.86 / 5.87** | **27.29** (27.32 / 27.26) | **5861** | **1067** | 8 | 1403 | 46 / 48 |
+| prefix | 12 | sequential | 31.51 / 39.31 | 4.57 (5.08 / 4.07) | 18100 | 16570 | — | 1122 | 100 / 100 |
+| prefix | 12 | **batched** | **4.95 / 4.83** | **32.71** (32.33 / 33.09) | **4891** | **884** | 8 | 1402 | 61 / 62 |
+| noprefix (без общего префикса) | 6 | sequential | 19.08 / 19.05 | 8.39 (8.39 / 8.40) | 11576 | 9911 | — | 1121 | 69 / 69 |
+| noprefix | 6 | **batched** | **6.61 / 6.43** | **24.53** (24.20 / 24.86) | **6521** | **1214** | 8 | 1319 | 61 / 54 |
+| noprefix | 12 | sequential | 24.44 / 28.02 | 6.13 (6.55 / 5.71) | 14637 | 12668 | — | 1122 | 100 / 100 |
+| noprefix | 12 | **batched** | **6.34 / 6.76** | **24.45** (25.23 / 23.67) | **6549** | **1302** | 8 | 1317 | 68 / 69 |
+
+Итоги (по медианам):
+- **Throughput (суммарные токены/с):** prefix t6 5.58 → 27.29 (**×4.9**), prefix t12
+  4.57 → 32.71 (**×7.2**), noprefix t6 8.39 → 24.53 (**×2.9**), noprefix t12 6.13 → 24.45
+  (**×4.0**). Батчевый сервер быстрее и за счёт батчевого decode, и за счёт быстрого
+  prefill-ядра `SvcEngine` (у `Runtime.generate` prefill идёт по-токенно decode-шагом).
+- **TTFT p50:** prefix t6 14141 → 1067 мс (×13), prefix t12 16570 → 884 мс (×19);
+  noprefix t6 9911 → 1214 мс (×8), noprefix t12 12668 → 1302 мс (×9.7).
+- **Latency p50 (полный ответ):** prefix 15464 → 5861 мс (t6), 18100 → 4891 мс (t12);
+  noprefix 11576 → 6521 мс (t6), 14637 → 6549 мс (t12).
+- **Память:** пик RSS батчевого сервера 1317–1403 МБ против 1121–1122 МБ у
+  `http_server.py` (+196…+281 МБ: KV-пул 262.5 МиБ fp32, prefix-кэш до 64 блоков
+  ~157 МБ fp32, в noprefix сценарии кэш заполнен меньше; `--kv-dtype bf16` уменьшает
+  KV-пул и кэш вдвое, но в замерах не проверялся).
+- `Load` — общая загрузка хоста (12 логических CPU) во время прогона, включает сам
+  нагрузочный прогон: sequential t12 с 12 OpenMP-потоками упирается в 100%; t6 — 54–69%
+  (плюс фон). Парные прогоны чередовали порядок серверов; разброс r0/r1 у sequential t12
+  (31.5 vs 39.3 с) — вклад фоновой нагрузки/частот, знак выигрыша устойчив.
+
+### `refill` vs `static` на батчевом сервере (R > B)
+
+Те же промпты с общим ChatML-префиксом, `threads=12`, fp32, 2 повторных прогона с
+чередованием; `static` — `admit_order=fifo`, `refill` — `admit_order=longest`
+(рекомендация `service/SCHEDULER.md`).
+
+| Сценарий | Политика | Wall, с (r0/r1) | tok/s (медиана; r0/r1) | Latency p50, мс (r0/r1) | TTFT p50, мс (r0/r1) | TTFT p90, мс (r0/r1) | RSS peak, МБ | Load %, r0/r1 |
+|---|---|---|---|---|---|---|---|---|
+| R=8, B=4 (2 батча по 4; 160 токенов) | `static` + `fifo` | 10.79 / 10.80 | 14.82 (14.83 / 14.82) | 8094 / 8016 | 3305 / 3226 | 6058 / 5991 | 1366 | 69 / 70 |
+| R=8, B=4 | **`refill` + `longest`** | **10.14 / 10.50** | **15.51** (15.78 / 15.24) | 7606 / 7941 | 3109 / 3285 | 5928 / 6078 | 1365 | 66 / 68 |
+| R=16, B=8 (2 батча по 8; 316 токенов) | `static` + `fifo` | 12.82 / 14.66 | 23.10 (24.66 / 21.55) | 9691 / 11188 | 4344 / 5058 | 7991 / 9241 | 1411 | 70 / 76 |
+| R=16, B=8 | **`refill` + `longest`** | **13.05 / 13.18** | **24.09** (24.21 / 23.97) | 9786 / 9865 | 4361 / 4337 | 8095 / 8003 | 1411 | 71 / 67 |
+
+- R=8, B=4 (R > B в 2 раза): `refill`+`longest` даёт +4–6% throughput по медиане
+  (14.82 → 15.51 ток/с), latency p50 −3.5%, TTFT p50 на уровне/чуть лучше; батчи по 4
+  запроса в обоих случаях.
+- R=16, B=8: по медиане +4% (23.10 → 24.09 ток/с), но знак нестабилен по прогонам
+  (r0: 12.82 c static vs 13.05 c refill, r1: 14.66 vs 13.18 при разном фоне 76% vs 67%);
+  TTFT практически одинаковый. Здесь `max_new_tokens` узкий (16..24), поэтому длинного
+  хвоста, который снимает LPT-порядок `longest`, почти нет; в `service/SCHEDULER.md`
+  (Gs 16..32, R=16) `refill`+`longest` давал +20%. Вывод: в этом сценарии `refill`
+  не хуже `static` и немного лучше при R > B; при R ≤ B (8 запросов, `batch_size=8`)
+  оба варианта дают один батч и паритет.
+
+## Проверки
+
+```powershell
+$env:LUT_BITNET_MODEL_DIR = 'D:\projects\_other_\ai-research\models\_cache\bitnet-2b4t'
+# быстрые mock-тесты (без модели/DLL) + реальные (skip, если нет весов/DLL/gcc)
+python -m pytest server/test_batched.py -q
+python -m pytest server/test_batched.py -q -k "not real"
+python -m pytest server/test_batched.py -q -k "real"
+# обычный сервер не сломан
+python -m pytest server/test_http.py -q
+# живой сервер
+python server/batched_server.py --host 127.0.0.1 --port 8000 --threads 6
+curl.exe -s http://127.0.0.1:8000/health
+curl.exe -s -X POST http://127.0.0.1:8000/generate -H "Content-Type: application/json" ^
+  -d "{\"prompt\":\"The capital of France is\",\"max_new_tokens\":8}"
+# замеры
+python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_results.json
+```
+
+Покрытие `server/test_batched.py`:
+- mock (без модели): `/health`; 8 одновременных запросов собираются в один батч
+  (batch_size=8, все ответы корректны, аргументы `run_schedule_svc`); разделение на
+  несколько батчей при `batch_size=4`; одиночный запрос (batch_size=1); `add_bos=false`;
+  `/health` во время занятого батча; переполнение очереди → 503 + `Retry-After`;
+  ошибка планировщика → 500 и воркер жив; обрыв клиента во время батча не ломает воркер;
+  `stop()` завершает текущий батч, ожидающим отдаёт 503; `stop_reason=eos`;
+  коды 400/404/405/413, `stream=true` → 400, лимиты `max_S`/`cap`, отсутствие
+  `Content-Length`.
+- real (модель + DLL + gcc): `/health`; greedy `token_ids`/`text`/`prompt_tokens`/
+  `stop_reason` совпадают с `Runtime.generate` на 4 промптах с `add_bos=true` и одном
+  с `add_bos=false` (G=8); 8 одновременных запросов батчатся (batch_size ≥ 2) и
+  совпадают с `Runtime.generate`; лимиты `max_S`/`cap` → 400, `stream=true` → 400.
+
+## Ограничения
+
+- **Нет real-time стриминга:** `stream=true` → 400; SSE только в `http_server.py`.
+- **Только greedy:** нет сэмплирования/температуры/top-p/сида; число потоков только
+  на весь сервер (`--threads`).
+- **Контекст:** `max_S=192` токена (включая BOS) на промпт; `prompt + max_new_tokens + 1
+  <= cap=224`; `max_new_tokens <= --max-new-tokens-limit` (256 по умолчанию). Длинные
+  промпты (>192 токенов) и сумма >224 отклоняются с 400, а не режутся.
+- **Батч до 8** (`SvcEngine.max_slots=8`), `batch_size` фиксирован на процесс.
+  Ожидание добора `--max-wait-ms` добавляется к latency одиночного запроса.
+- **Очередь:** до `--max-queue` ожидающих (по умолчанию 64), сверх — 503. Активный батч
+  в лимит не входит. Приоритетов/отмены нет.
+- **Обрыв клиента:** запрос уже в батче не отменяется (воркер его досчитывает), результат
+  просто некому отправить; воркер и остальные запросы не страдают. Ожидающий запрос
+  отменённого клиента тоже будет обработан.
+- **Один процесс = одна модель**, без горячей перезагрузки; `--model-dir` меняет
+  `LUT_BITNET_MODEL_DIR` в процессе.
+- **Нет auth/TLS/CORS** — только localhost/доверенная сеть или reverse proxy.
+  Таймаут сокета обработчика 30 с (как в `http_server.py`); лимит тела 1 МиБ.
+- **Память:** `SvcEngine` (KV-пул 262.5 МиБ fp32 / 131.25 МиБ bf16) + `PrefixKVCache`
+  (64 блока: ~157 МБ fp32 / ~79 МБ bf16) + кэши LUT-кодов; пик RSS на замерах ~1.3–1.4 ГБ
+  (больше, чем ~1.1 ГБ у `http_server.py`), подробности в таблице.
+- **Политики:** по умолчанию `refill`+`longest` (лучше при R > B, см.
+  `service/SCHEDULER.md`); при R ≤ B выигрыш к `static` ~0, а `longest` может ухудшать
+  TTFT коротких запросов. `static`, `continuous`, `decode-priority`, `fifo` доступны
+  флагами для экспериментов.
+
+## Что проверено и что нет
+
+Проверено локально (Windows 11, gcc 15.2, Python 3.10, fp32 KV):
+- `server/test_batched.py` — все mock- и real-тесты; `server/test_http.py` — не сломан.
+- живой сервер (`curl`/urllib), 8 одновременных запросов, замеры `bench_batched.py`.
+- `refill` vs `static` на R=8/B=4 и R=16/B=8 (см. таблицу).
+
+Проверено в Docker (`lut-bitnet-test`, Ubuntu 24.04, gcc, Python 3.10, репозиторий и
+модель смонтированы в `/work` и `/model`): `python3 build.py`, `python3 service/service.py
+build`, затем `python3 -m pytest server/test_batched.py -q` → **17 passed** (50.4 с,
+включая real-тесты с моделью); на Windows `server/test_batched.py` — 17 passed (38.4 с),
+`server/test_http.py` — 9 passed (14.9 с). Живой CLI-сервер на Windows: `/health` 200,
+`/generate` 200 (`batch_size=1`, `text=" Paris. ..."`), `stream=true` → 400, `curl.exe /health`
+→ 200.
+
+Не проверено / ограничения замеров:
+- bf16-KV для батчевого сервера не бенчмаркался (только fp32; bf16 проверен в
+  `service/test_bf16.py` / `service/BF16_KV.md`).
+- Хост во время замеров общий (фоновая нагрузка менялась, `Load` в таблице); числа —
+  парные/повторные на одном хосте (Ryzen 5 5500U), не гарантия на другой машине.
+- Нет длительного нагрузочного/soak-теста, профиля с EOS-ранними остановками и
+  смешанным реальным трафиком, нет проверки на нескольких клиентах/прокси.
+- Отмена запроса при обрыве клиента не реализована (запрос досчитывается в батче).
+- Нет TLS/auth/лимитов частоты; не проверялась работа за reverse proxy.
