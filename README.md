@@ -96,6 +96,22 @@ python service\service.py bench --threads 6
 - **Важно:** continuous batching для этого движка **хуже** static по throughput/makespan на 2–15% (b8-LUT всегда считает 8 полос, интерливинг добавляет шаги), хотя TTFT p50 на R16 чуть лучше. Для BitNet используйте статический батч B=8 + prefix-кэш.
 - TTL/tenant: KV BitNet — 0.1536 МБ/токен (блок 16 = 2.46 МБ); TTL 300 с снижает пик памяти в ~1.3–2 раза на трассах при потере skipped 0.01–0.81 п.п. (полные числа — в исследовательском отчёте). Симуляция политик в этот репозиторий не переносилась.
 
+## HTTP-сервис (`server/`)
+
+Минимальный HTTP-сервер на стандартной библиотеке Python (`ThreadingHTTPServer`) с потоковой SSE-генерацией; подробности и примеры — в `server/README.md`.
+
+```bat
+python server\http_server.py --host 127.0.0.1 --port 8000 --threads 6
+
+curl -s http://127.0.0.1:8000/health
+curl -s -X POST http://127.0.0.1:8000/generate -H "Content-Type: application/json" ^
+  -d "{\"prompt\":\"The capital of France is\",\"max_new_tokens\":16,\"stream\":false}"
+```
+
+- `GET /health`, `POST /generate` (`stream: false` → JSON, `stream: true` → SSE `token`/`done`/`error`).
+- Один воркер, один `Runtime`, запросы сериализуются блокировкой (health отвечает и во время генерации); только greedy; без auth/TLS/CORS — для localhost/за reverse proxy.
+- Тесты: `python -m pytest server/test_http.py -q` (mock-тесты без модели + реальные, если есть веса).
+
 ## Структура
 
 ```
@@ -104,6 +120,7 @@ lut-bitnet/
   bench.py                      обёртка бенчмарка
   lut_bitnet/                   Python-пакет (engine, CLI, model, selftest, bench, csrc)
   service/                      сервисный прототип (service.py, compat.py, bitnet_service.c)
+  server/                       HTTP/SSE-сервер поверх Runtime (http_server.py, тесты, README)
   scripts/download_model.py     загрузка весов/токенизатора с Hugging Face
   tests/                        pytest-тесты (нужны веса; kernel-тест работает без них)
   LICENSE                       MIT (наш код)
