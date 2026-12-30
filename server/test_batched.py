@@ -298,6 +298,44 @@ def test_reject_queue_nonblocking():
                     pass
 
 
+def test_server_close_race_closes_late_rejected_socket():
+    httpd = hs.BoundedThreadingHTTPServer(('127.0.0.1', 0), hs.Handler, max_connections=1)
+    started, release = threading.Event(), threading.Event()
+
+    def slow_reject(sock):
+        started.set()
+        release.wait(2.0)
+
+    httpd._reject_connection = slow_reject
+    socks = [socket.socketpair(), socket.socketpair()]
+    t_close = None
+    try:
+        httpd._conn_sem.acquire()
+        httpd.process_request(socks[0][0], ('127.0.0.1', 0))
+        assert started.wait(1.0)
+        t_close = threading.Thread(target=httpd.server_close)
+        t_close.start()
+        assert wait_until(lambda: getattr(httpd, '_reject_closing', False), 1.0)
+        t0 = time.perf_counter()
+        httpd.process_request(socks[1][0], ('127.0.0.1', 0))
+        assert time.perf_counter() - t0 < 0.1
+        socks[1][1].settimeout(1.0)
+        assert socks[1][1].recv(1) == b''
+    finally:
+        release.set()
+        if t_close is not None:
+            t_close.join(3.0)
+            assert not t_close.is_alive()
+        else:
+            httpd.server_close()
+        for a, b in socks:
+            for s in (a, b):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
 def test_queue_timeout_503_worker_survives():
     sched = FakeScheduler(block=True)
     with running_batched(sched, threads=2, batch_size=1, max_wait_ms=10,

@@ -292,9 +292,17 @@ class SvcEngine:
                 vc[li] = int(self._slot_ptrs[s][li]) + self._half
             self._slot_kc[s], self._slot_vc[s] = kc, vc
 
-    def prefill(self, slot, ids, offset, nthreads, do_lm_head=True, prof=None):
-        if not (0 <= int(slot) < self.max_slots):
+    def _check_slot(self, slot):
+        if isinstance(slot, bool) or not isinstance(slot, (int, np.integer)):
+            raise ValueError(
+                f"slot must be an integer in 0..{self.max_slots - 1}, got {slot!r}")
+        s = int(slot)
+        if not (0 <= s < self.max_slots):
             raise ValueError(f"slot must be in 0..{self.max_slots - 1}, got {slot!r}")
+        return s
+
+    def prefill(self, slot, ids, offset, nthreads, do_lm_head=True, prof=None):
+        slot = self._check_slot(slot)
         if int(offset) < 0:
             raise ValueError(f"offset must be >= 0, got {offset!r}")
         S = len(ids)
@@ -327,9 +335,7 @@ class SvcEngine:
                 f"slots/positions/tokens length mismatch: {B}/{len(positions)}/{len(tokens)}")
         if not (1 <= B <= 8):
             raise ValueError(f"batch size must be in 1..8, got {B}")
-        for s in slots:
-            if not (0 <= int(s) < self.max_slots):
-                raise ValueError(f"slot must be in 0..{self.max_slots - 1}, got {s!r}")
+        slot_ids = [self._check_slot(s) for s in slots]
         for p in positions:
             if not (0 <= int(p) < self.cap):
                 raise ValueError(f"position must be in 0..{self.cap - 1}, got {p!r}")
@@ -341,7 +347,7 @@ class SvcEngine:
         pos_np = np.ascontiguousarray(positions, dtype=np.int32)
         kptr = np.empty((self.nl, B), dtype=np.uintp)
         vptr = np.empty((self.nl, B), dtype=np.uintp)
-        for b, s in enumerate(slots):
+        for b, s in enumerate(slot_ids):
             kptr[:, b] = self._slot_ptrs[s]
             vptr[:, b] = self._slot_ptrs[s] + self._half
         pp = 0 if prof is None else prof.ctypes.data
@@ -364,8 +370,7 @@ class SvcEngine:
         if not isinstance(payloads, (list, tuple)):
             raise ValueError(
                 f"payloads must be a list or tuple of block arrays, got {type(payloads).__name__}")
-        if not (0 <= int(slot) < self.max_slots):
-            raise ValueError(f"slot must be in 0..{self.max_slots - 1}, got {slot!r}")
+        slot = self._check_slot(slot)
         if len(payloads) * BLOCK > self.cap:
             raise ValueError(f"payload blocks ({len(payloads)} * {BLOCK}) exceed cap {self.cap}")
         for b, pl in enumerate(payloads):

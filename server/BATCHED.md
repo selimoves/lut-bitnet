@@ -105,7 +105,7 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
 
 ```json
 {"status": "ok", "batched": true, "threads": 6, "model": "bitnet-2b4t",
- "version": "0.1.2", "queue": 0, "busy_batch": 0}
+ "version": "0.1.3", "queue": 0, "busy_batch": 0}
 ```
 
 `queue` — число ожидающих запросов в очереди; `busy_batch` — размер батча, который
@@ -268,7 +268,11 @@ for line in r.fp:
   очередь (64) и сразу возвращается — accept-loop не блокируется. `503` JSON
   `too many connections` (`Connection: close`) отправляет фоновый daemon reject-worker
   без создания потока на запрос; при переполнении очереди сокет закрывается без потока.
-  Семафор освобождается после завершения потока.
+  Семафор освобождается после завершения потока. `server_close()` сериализует приём и
+  закрытие reject-очереди: сокеты, пришедшие после начала закрытия, немедленно
+  закрываются, уже поставленные в очередь — забираются drain'ом, reject-worker
+  останавливается через sentinel и `join(timeout=1.0)`; повторный/параллельный
+  `server_close()` безопасен.
 
 Замеры стрима (локально Windows 11, Ryzen 5 5500U, fp32 KV, `--threads 6 --batch-size 8
 --max-wait-ms 250`, 8 одновременных запросов, `G=12`, 96 токенов; время клиента):

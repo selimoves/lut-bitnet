@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.3 — 30.12.2026
+
+Патч-релиз: валидация `slot` и close-race reject-очереди.
+
+- **Контракт сервиса:** `SvcEngine._check_slot` проверяет, что `slot` — целое (`int`/`np.integer`, не `bool`) в диапазоне `0..max_slots-1`, и возвращает `int`; используется в `prefill`, `decode_batch` (для каждого элемента `slots`) и `copy_blocks_in`. `None`, `True`/`False`, `'0'`, `1.5`, отрицательные и `>= max_slots` дают `ValueError` до `int()`/C-вызовов (в том числе под `python -O`); валидные `int`/`np.int64` работают как раньше.
+- **HTTP-сервер:** `BoundedThreadingHTTPServer` сериализует `process_request` и `server_close` через `_reject_lock`/`_reject_close_lock` и флаг `_reject_closing`: при закрытии поздние отклонённые сокеты немедленно закрываются (`shutdown_request`), сокеты из reject-очереди забираются drain'ом, reject-worker останавливается через sentinel и `join(timeout=1.0)`; повторный/параллельный `server_close()` безопасен, `BatchedHTTPServer`/`LutHTTPServer` не затронуты.
+- **Документация и версия:** синхронизированы версия `0.1.3` (пакет, сервер, CI/wheel, `server/README.md`, `server/BATCHED.md`, `docs/INSTALL.md`).
+
 ## v0.1.2 — 30.12.2026
 
 Патч-релиз: границы KV-контекста и неблокирующий 503.

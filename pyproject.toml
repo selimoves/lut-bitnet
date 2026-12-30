@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lut-bitnet"
-version = "0.1.2"
+version = "0.1.3"
 description = "Exact FP32 LUT CPU runtime for ternary LLM BitNet-2B4T (numpy + C core via ctypes)"
 readme = "README.md"
 license = {text = "MIT"}

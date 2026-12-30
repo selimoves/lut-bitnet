@@ -80,6 +80,10 @@ def test_svc_engine_prefill_validation():
     with pytest.raises(ValueError):
         eng.prefill(2, [1], 0, 1)
     with pytest.raises(ValueError):
+        eng.prefill(None, [1], 0, 1)
+    with pytest.raises(ValueError):
+        eng.prefill(True, [1], 0, 1)
+    with pytest.raises(ValueError):
         eng.prefill(0, [1], -1, 1)
     with pytest.raises(ValueError):
         eng.prefill(0, [1], 8, 1)
@@ -122,6 +126,27 @@ def test_svc_engine_copy_blocks_in_validation():
         eng.copy_blocks_in(0, [good] * 2)
     with pytest.raises(ValueError):
         eng.copy_blocks_in(2, [good])
+    with pytest.raises(ValueError):
+        eng.copy_blocks_in(None, [])
+    with pytest.raises(ValueError):
+        eng.copy_blocks_in(True, [])
+
+
+def test_svc_engine_slot_validation_all_methods():
+    eng = _dummy_engine()
+    with pytest.raises(ValueError):
+        eng.decode_batch([None], [0], [1], 1)
+    with pytest.raises(ValueError):
+        eng.decode_batch([True], [0], [1], 1)
+    r = eng._check_slot(np.int64(1))
+    assert r == 1 and type(r) is int
+    assert eng._check_slot(0) == 0
+    for bad in (1.5, '0'):
+        with pytest.raises(ValueError):
+            eng._check_slot(bad)
+    eng2 = _dummy_engine(max_S=16, cap=16, max_slots=2)
+    good = np.zeros((eng2.nl, 2, sv.BLOCK, sv.KV_ROW), dtype=np.float32)
+    eng2.copy_blocks_in(np.int64(1), [good])
 
 
 def test_run_schedule_svc_validation(monkeypatch):

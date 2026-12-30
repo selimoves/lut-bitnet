@@ -21,7 +21,7 @@
 - **`lm_head` (выходной словарь):** ~18–25 мс (28–38% decode) — упирается в DRAM-полку (~33–35 ГБ/с); точные оптимизации дают <3–5%. Есть экспериментальный lossy-режим `Runtime(lm_head_dtype="int8")` / `LUT_BITNET_LM_HEAD=int8` (int8 weight-only, per-row scale, только `lm_head`): слой ×1.8–2.0, decode ×1.12–1.16, RSS −312 МБ, NLL +0.00155 (+0.048%), argmax 98.4%; по умолчанию остаётся точный BF16. Подробности — `docs/LM_HEAD.md`.
 - **Сравнение с bitnet.cpp:** мы быстрее на 6 потоках в decode (×1.37) и prefill (×1.3–1.5) и точнее (bitnet.cpp использует int8-активации: NLL +0.003, top-1 97.0%); на 1 потоке bitnet.cpp быстрее в decode (×1.2). Числа зависят от машины и фоновой нагрузки.
 
-## Установка (v0.1.2)
+## Установка (v0.1.3)
 
 Подробно — [docs/INSTALL.md](docs/INSTALL.md), история — [CHANGELOG.md](CHANGELOG.md).
 

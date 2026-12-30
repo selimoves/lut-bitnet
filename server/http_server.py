@@ -1,7 +1,7 @@
 """Minimal single-worker HTTP server for lut-bitnet (stdlib only).
 
 Endpoints:
-  GET  /health   -> {"status":"ok","model":"bitnet-2b4t","threads":6,"version":"0.1.2"}
+  GET  /health   -> {"status":"ok","model":"bitnet-2b4t","threads":6,"version":"0.1.3"}
   POST /generate -> JSON body {"prompt": str, "max_new_tokens": int = 32,
                                "stream": bool = false, "add_bos": bool = true}
        stream=false: JSON stats + text/token_ids
@@ -178,6 +178,9 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self.max_connections = max(1, int(max_connections))
         self._conn_sem = threading.BoundedSemaphore(self.max_connections)
         self._reject_q = queue.Queue(maxsize=64)
+        self._reject_lock = threading.Lock()
+        self._reject_close_lock = threading.Lock()
+        self._reject_closing = False
         self._reject_stop = threading.Event()
         self._reject_closed = False
         self._reject_thread = threading.Thread(
@@ -188,9 +191,16 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def process_request(self, request, client_address):
         if not self._conn_sem.acquire(blocking=False):
             # Hand the socket to the reject worker; never block the accept loop.
-            try:
-                self._reject_q.put_nowait(request)
-            except queue.Full:
+            close_now = False
+            with self._reject_lock:
+                if self._reject_closing:
+                    close_now = True
+                else:
+                    try:
+                        self._reject_q.put_nowait(request)
+                    except queue.Full:
+                        close_now = True
+            if close_now:
                 self.shutdown_request(request)
             return
         try:
@@ -246,32 +256,44 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 except Exception:
                     pass
 
-    def _drain_reject_q(self):
+    def _take_reject_q(self):
+        # Caller must hold _reject_lock.
+        reqs = []
         while True:
             try:
                 req = self._reject_q.get_nowait()
             except queue.Empty:
-                return
-            if req is None:
-                continue
+                return reqs
+            if req is not None:
+                reqs.append(req)
+
+    def _close_sockets(self, reqs):
+        for req in reqs:
             try:
                 self.shutdown_request(req)
             except Exception:
                 pass
 
     def server_close(self):
-        if self._reject_closed:
-            return
-        self._reject_stop.set()
-        self._drain_reject_q()
-        try:
-            self._reject_q.put_nowait(None)
-        except queue.Full:
-            pass
-        self._reject_thread.join(timeout=1.0)
-        self._drain_reject_q()
-        self._reject_closed = True
-        super().server_close()
+        with self._reject_close_lock:
+            if self._reject_closed:
+                return
+            with self._reject_lock:
+                self._reject_closing = True
+                self._reject_stop.set()
+                stale = self._take_reject_q()
+                try:
+                    self._reject_q.put_nowait(None)
+                except queue.Full:
+                    pass
+            self._close_sockets(stale)
+            self._reject_thread.join(timeout=1.0)
+            with self._reject_lock:
+                stale = self._take_reject_q()
+            self._close_sockets(stale)
+            super().server_close()
+            with self._reject_lock:
+                self._reject_closed = True
 
     def process_request_thread(self, request, client_address):
         try:
