@@ -1,0 +1,25 @@
+# build artifacts and native binaries
+build/
+service/build/
+*.dll
+*.exe
+*.so
+*.o
+
+# model weights, caches and data (downloaded separately)
+models/
+data/
+*.safetensors
+*.gguf
+*.npz
+*.pt
+*.bin
+
+# runtime outputs
+service/raw/
+service/results.json
+service/*_results.json
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

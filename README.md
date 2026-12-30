@@ -1,0 +1,130 @@
+# lut-bitnet
+
+Точный CPU-рантайм для тернарной LLM **BitNet-2B4T** (2.084 млрд тернарных весов, 30 слоёв) на таблицах подстановки (LUT): без умножений на веса, с FP32-активациями и результатом, совпадающим с fp32-эталоном.
+
+> Код выделен из исследовательского проекта [selimoves/ai-research](https://github.com/selimoves/ai-research) (раунды 7–10). Здесь — продуктовая часть: runtime, CLI, сервисный слой и тесты.
+
+## Что внутри
+
+- **C-ядро** (`lut_bitnet/csrc/bitnet_lut.c`): AVX2/OpenMP + спиновый пул; тернарные матрицы кодируются в таблицы (k5/T8 для decode, k4/T4 для prefill/batch), fused-шаг на 30 слоёв, C-нормы/ReLU²/внимание/RoPE, BF16 `lm_head`.
+- **Python-пакет `lut_bitnet`**: `Runtime`, `generate` / `prefill` / `batch_generate`, потоковый вывод, кэш LUT-кодов, CLI.
+- **Сервисный слой** (`service/`): prefix-KV-кэш, батчевый decode B≤8, continuous/static batching, TTL/tenant-квоты (референсный прототип).
+- **Бенчмарк и тесты**: `bench.py`, `lut_bitnet/bench.py`, `tests/` (pytest), `selftest`.
+
+## Точность и скорость (кратко)
+
+- **Точность:** выход совпадает с fp32-эталоном на тех же весах: NLL 8×64 WikiText-2 — `3.25218013` против `3.25218010` (Δ 2.7e-8), top-1 100%; hidden rel L2 ~3–7e-7; ядра `exact_int` бит-в-бит.
+- **Decode B=1:** ~71 мс/токен (**14 ток/с**) на 6 потоках Ryzen 5 5500U (Zen2, без AVX-512/VNNI) в парном сравнении с bitnet.cpp (97.5 мс, 10.3 ток/с); на 12 потоках со спиновым пулом в тихом окне до ~59 мс (16.8 ток/с).
+- **Prefill:** S=64/128 — ~88–93 ток/с на 6 потоках (147 ток/с в тихом окне на 12).
+- **Батч B=8:** до **56 ток/с** суммарно (12 потоков).
+- **Память:** ~1.1–1.3 ГБ decode, 1.6–2.1 ГБ prefill/batch; веса читаются mmap, коды LUT ~398 МиБ (decode) / 497 МиБ (prefill).
+- **Сравнение с bitnet.cpp:** мы быстрее на 6 потоках в decode (×1.37) и prefill (×1.3–1.5) и точнее (bitnet.cpp использует int8-активации: NLL +0.003, top-1 97.0%); на 1 потоке bitnet.cpp быстрее в decode (×1.2). Числа зависят от машины и фоновой нагрузки.
+
+## Требования
+
+- **ОС:** Windows 10/11 (проверено). Код использует Win32-потоки и `_aligned_malloc`; для Linux нужен порт (`build.py` пока выдаёт понятную ошибку).
+- **Компилятор:** GCC (MSYS2 UCRT64, проверено 15.2) или `CC=...`; x86-64 с AVX2/FMA.
+- **Python:** 3.10+, `numpy`; `tokenizers` (для текстовых промптов), `pyarrow` (опционально, WikiText-2 для бенчмарка), `torch` (только для медленного эталонного теста).
+- **Железо:** 16 ГБ RAM; 6–12 потоков; GPU не требуется.
+
+## Быстрый старт
+
+```bat
+:: 1. веса и токенизатор (~1.2 ГБ, в models/_cache/bitnet-2b4t, не коммитятся)
+python scripts\download_model.py
+
+:: 2. собрать C-ядро -> build\bitnet_lut.dll
+python build.py
+
+:: 3. собрать LUT-кэши кодов (если ещё нет; ~13–18 с на режим)
+python -m lut_bitnet build-cache --what decode_full,prefill_full
+
+:: 4. генерация (по умолчанию 6 потоков, жадный декод, BOS добавляется)
+python -m lut_bitnet generate "The capital of France is" -n 32 -t 6
+
+:: 5. самопроверка (ядра, бит-точность, эталон torch ~25 с, smoke)
+python -m lut_bitnet selftest
+
+:: 6. бенчмарк (JSON + CSV)
+python bench.py
+```
+
+Другой каталог модели: `--model-dir PATH` или переменная `LUT_BITNET_MODEL_DIR`.
+Путь к DLL: `LUT_BITNET_DLL` или `LutDLL(path)`.
+
+### CLI
+
+```
+python -m lut_bitnet generate "prompt" -n 32 -t 6 [--no-echo] [--quiet] [--json] [--compiled] [--no-bos]
+python -m lut_bitnet prefill "prompt" [-t 6]
+python -m lut_bitnet bench --quick
+python -m lut_bitnet selftest
+python -m lut_bitnet build-cache [--what decode_full,prefill_full,decode_comp,prefill_comp] [--force]
+python -m lut_bitnet info
+```
+
+### Python API
+
+```python
+from lut_bitnet import Runtime
+
+with Runtime(threads=6) as rt:
+    res = rt.generate("The capital of France is", max_new_tokens=16)
+    print(res.text, res.ms_per_token, res.stop_reason)
+
+    # потоковый вывод
+    for piece in rt.generate_stream("Once upon a time", max_new_tokens=16):
+        print(piece.text, end="", flush=True)
+
+    # одинаковые по длине промпты можно декодировать батчем B<=8
+    outs = rt.batch_generate(["Prompt A ...", "Prompt B ..."], max_new_tokens=8)
+```
+
+## Сервисный прототип (`service/`)
+
+Референсный серверный слой для BitNet-2B4T: KV-пул на слоты, prefix-KV-кэш (блоки 16, blake2b-цепочка, LRU, wall-TTL, tenant-квоты), prefill с произвольной позиции, батчевый decode B≤8 с разными позициями, планировщик static/continuous.
+
+```bat
+python service\service.py selftest --threads 6
+python service\service.py prefix --threads 6
+python service\service.py bench --threads 6
+```
+
+- Всё бит-в-бит: offset=0 == полный prefill, chunked == full, prefix-кэш == полный prefill, B=8 с разными длинами == B=1, greedy 8/8.
+- Prefix-кэш: P=32/R=16 — 46.9% prefill-токенов и 36–40% времени; P=48 — 56.2%/45–52%.
+- Батч B=8 даёт ×1.8–2.2 throughput к B=1 (13–16 ток/с на R16 при 6–12 потоках).
+- **Важно:** continuous batching для этого движка **хуже** static по throughput/makespan на 2–15% (b8-LUT всегда считает 8 полос, интерливинг добавляет шаги), хотя TTFT p50 на R16 чуть лучше. Для BitNet используйте статический батч B=8 + prefix-кэш.
+- TTL/tenant: KV BitNet — 0.1536 МБ/токен (блок 16 = 2.46 МБ); TTL 300 с снижает пик памяти в ~1.3–2 раза на трассах при потере skipped 0.01–0.81 п.п. (полные числа — в исследовательском отчёте). Симуляция политик в этот репозиторий не переносилась.
+
+## Структура
+
+```
+lut-bitnet/
+  build.py, build.bat           сборка C-ядра -> build/bitnet_lut.dll
+  bench.py                      обёртка бенчмарка
+  lut_bitnet/                   Python-пакет (engine, CLI, model, selftest, bench, csrc)
+  service/                      сервисный прототип (service.py, compat.py, bitnet_service.c)
+  scripts/download_model.py     загрузка весов/токенизатора с Hugging Face
+  tests/                        pytest-тесты (нужны веса; kernel-тест работает без них)
+  LICENSE                       MIT (наш код)
+```
+
+## Ограничения
+
+- Windows-only (Win32-потоки/`_aligned_malloc`); Linux/ARM/GPU-порты не сделаны.
+- Только архитектура BitNet-2B4T и формат весов HF safetensors (U8 packed ternary + BF16 scale); другие модели не поддерживаются.
+- «Точность» — относительно fp32-эталона на тех же деквантованных весах, а не относительно оригинального BF16-инференса HF.
+- Скорость измерена на Ryzen 5 5500U (6C/12T, AVX2/FMA, без AVX-512/VNNI); на другом железе и под фоновой нагрузкой числа меняются. Дефолт — 6 потоков: 12 спин-потоков под сильным фоном дают хвосты.
+- Сервис — референсный прототип: нет HTTP/стриминга, bf16-KV, preemption/paged KV.
+- Веса модели не входят в репозиторий; их лицензия — лицензия модели BitNet-2B4T. Код `bitnet.cpp` не включён.
+
+## Дорожная карта
+
+- Linux-порт C-ядра (pthread/OpenMP вместо Win32) и CI на Linux.
+- HTTP/стриминговый сервис, bf16-KV, непрерывный батчинг с гибким 4-полосным форматом.
+- Ускорение `lm_head` (24 мс, ~34% decode) и prefill >128 / длинный контекст.
+- GPU-ready QAT-пайплайн SmolLM2-135M → ternary и порты сертифицированного слоя (CUDA/Triton/NEON) — пока в исследовательском репозитории.
+
+## Лицензия
+
+Наш код — MIT (см. `LICENSE`). Модель BitNet-2B4T и её веса распространяются отдельно (см. карточку модели на Hugging Face).
