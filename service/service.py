@@ -224,6 +224,7 @@ class SvcEngine:
     kv_dtype="fp32" (default, bit-exact legacy layout) or "bf16": KV slots hold uint16
     bf16 bits (RNE packing on write, bf16->fp32 conversion in registers inside attention),
     halving KV pool memory (0.1536 -> 0.0768 MB/token).
+    cap must be in 1..MAX_POS (4096, RoPE tables are built for MAX_POS); default 224.
     """
 
     def __init__(self, max_S=192, max_slots=8, cap=224, kv_dtype="fp32"):
@@ -233,8 +234,8 @@ class SvcEngine:
             raise ValueError(f"max_S must be in 1..{r9.MAX_POS}, got {max_S!r}")
         if not (1 <= int(max_slots) <= 8):
             raise ValueError(f"max_slots must be in 1..8, got {max_slots!r}")
-        if int(cap) < 1:
-            raise ValueError(f"cap must be >= 1, got {cap!r}")
+        if not (1 <= int(cap) <= r9.MAX_POS):
+            raise ValueError(f"cap must be in 1..{r9.MAX_POS}, got {cap!r}")
         self.kv_dtype = kv_dtype
         self.kv_bytes_per_token = kv_bytes_per_token(kv_dtype)
         self.kv_bytes_per_block = kv_bytes_per_block(kv_dtype)
@@ -421,6 +422,8 @@ class B1FastStream:
         return self.eng.prefill(self.slot, ids, 0, nthreads, do_lm_head=True)
 
     def decode_step(self, tok, pos, nthreads):
+        if not (0 <= int(pos) < int(self.eng.cap)):
+            raise ValueError(f"pos must be in 0..{int(self.eng.cap) - 1}, got {pos!r}")
         self.ensure_pool(nthreads)
         self._id[0] = int(tok)
         L = self.L

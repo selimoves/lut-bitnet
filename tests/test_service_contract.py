@@ -41,7 +41,13 @@ def _dummy_engine(max_S=4, cap=8, max_slots=2):
     return eng
 
 
-def test_svc_engine_init_validation():
+def test_svc_engine_init_validation(monkeypatch):
+    def _boom(*a, **k):
+        raise AssertionError('loaded')
+
+    monkeypatch.setattr(sv, 'build_service_dll', _boom)
+    monkeypatch.setattr(sv.r9, 'ST', _boom)
+    monkeypatch.setattr(sv.r9, 'LutDLL', _boom)
     with pytest.raises(ValueError):
         sv.SvcEngine(kv_dtype='fp16')
     with pytest.raises(ValueError):
@@ -50,6 +56,21 @@ def test_svc_engine_init_validation():
         sv.SvcEngine(max_slots=9)
     with pytest.raises(ValueError):
         sv.SvcEngine(cap=0)
+    with pytest.raises(ValueError, match='1..4096'):
+        sv.SvcEngine(cap=r9.MAX_POS + 1)
+    for good in (1, r9.MAX_POS):
+        with pytest.raises(AssertionError, match='loaded'):
+            sv.SvcEngine(cap=good)
+
+
+def test_b1_fast_stream_decode_step_pos_validation():
+    b1 = sv.B1FastStream.__new__(sv.B1FastStream)
+    b1.eng = _dummy_engine(cap=8)
+    b1.pool_ready = False
+    with pytest.raises(ValueError, match='pos must be in 0..7'):
+        b1.decode_step(1, 8, 1)
+    with pytest.raises(ValueError, match='pos must be in 0..7'):
+        b1.decode_step(1, -1, 1)
 
 
 def test_svc_engine_prefill_validation():
