@@ -12,8 +12,8 @@ jobs:
       - uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          update: true
-          install: mingw-w64-ucrt-x86_64-gcc
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gcc-libs
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
