@@ -17,12 +17,14 @@
 HTTP handler (ThreadingHTTPServer, поток на соединение)
   POST /generate
     -> parse_generate_request() (переиспользуется server/http_server.py)
-    -> stream=true ? 400 : дальше
     -> tokenizer.encode(prompt, add_special_tokens=False).ids
        + [128000] если add_bos=true
     -> проверки: len(ids) <= max_S (192), len(ids)+max_new_tokens+1 <= cap (224)
-    -> BatchedApp.submit(): очередь deque под Condition (лимит max_queue=64)
-       -> ждёт threading.Event своего запроса
+    -> stream=false: BatchedApp.submit(): очередь deque под Condition (max_queue=64)
+       -> ждёт threading.Event своего запроса -> один JSON
+    -> stream=true : BatchedApp.submit_stream(): та же очередь + своя queue.Queue
+       (лимит stream_queue_size=1024) -> 200 text/event-stream -> читает свою очередь
+       и пишет SSE по мере генерации
   GET /health -> читает queue/busy_batch под тем же Condition, не ждёт батч
 
 Фоновый воркер (один поток, daemon):
@@ -32,10 +34,13 @@ HTTP handler (ThreadingHTTPServer, поток на соединение)
     run_schedule_svc(engine, prompts_ids, Gs,
                      policy=refill, batch_cap=batch_size, chunk_size=0,
                      nthreads=threads, cache=PrefixKVCache, eos=128001,
-                     admit_order=longest)
+                     admit_order=longest, on_token=worker_cb)
+    -> on_token(req_idx, token_id, info) для каждого токена (prefill-первый и
+       каждый decode-шаг батча): decode incremental piece и put_nowait в очередь
+       streaming-запроса; неблокирующе, переполнение -> req.overflow
     -> строки requests по idx раскладываются по запросам батча
     -> tokenizer.decode(gen, skip_special_tokens=True)
-    -> result / error + Event.set()
+    -> result / error + Event.set(); для streaming ещё ('done', result) в очередь
   ошибка планировщика -> 500 всем запросам батча, воркер продолжает работу
 
 Остановка (Ctrl+C / server_close):
@@ -107,7 +112,7 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
 | `prompt` | string | — | обязателен, не пустой и не из одних пробелов |
 | `max_new_tokens` | int | `32` | `1..--max-new-tokens-limit`; `len(prompt_ids)+max_new_tokens+1 <= 224` |
 | `add_bos` | bool | `true` | добавить BOS 128000 в начало токенов (как `Runtime.generate`) |
-| `stream` | bool | `false` | `true` → `400` (см. «Потоковый режим») |
+| `stream` | bool | `false` | `true` → SSE `text/event-stream` (см. «Потоковый режим») |
 
 Ответ `200 application/json`:
 
@@ -145,20 +150,97 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
 
 | Код | Когда | Тело |
 |---|---|---|
-| `400` | некорректный JSON/типы/пустой `prompt`/`max_new_tokens` вне `1..limit`; `stream=true`; промпт длиннее `max_S=192` (с BOS); `len(prompt_ids)+max_new_tokens+1 > cap=224`; нет/невалиден `Content-Length` | `{"error": "..."}` |
+| `400` | некорректный JSON/типы/пустой `prompt`/`max_new_tokens` вне `1..limit`; промпт длиннее `max_S=192` (с BOS); `len(prompt_ids)+max_new_tokens+1 > cap=224`; нет/невалиден `Content-Length` | `{"error": "..."}` |
 | `404` | неизвестный путь | `{"error": "not found"}` |
 | `405` | известный путь с неподдерживаемым методом; заголовок `Allow` | `{"error": "method not allowed"}` |
 | `413` | `Content-Length` > 1 МиБ | `{"error": "..."}` |
 | `500` | ошибка планировщика/движка в батче (всем запросам батча) | `{"error": "Type: message"}` |
 | `503` | очередь заполнена (`--max-queue`) — с `Retry-After: 1`; или сервер останавливается | `{"error": "..."}` |
 
-### Потоковый режим
+### Потоковый режим (SSE, real-time)
 
-`stream=true` возвращает `400` с подсказкой использовать `server/http_server.py`.
-Батчевый сервер не отдаёт токены в реальном времени: запросы копятся, затем весь батч
-считается `run_schedule_svc`, и только после этого каждый обработчик получает свой
-готовый результат и отправляет один JSON. Выдавать это за SSE/real-time было бы нечестно;
-для настоящего стрима используйте `http_server.py` (там SSE `token`/`done`/`error`).
+`stream=true` возвращает `Content-Type: text/event-stream; charset=utf-8` (статус 200)
+и события SSE в формате `event: <name>\ndata: <json>\n\n`:
+
+- `token` — `{"index": 0, "token_id": 128000-подобный int, "text": "<новый кусок текста>"}`;
+  `index` идёт 0,1,2,... по порядку токенов запроса; `text` — инкрементальный декод
+  (как в `Runtime.generate(stream=True)`), конкатенация кусков равна `done.text`.
+  Первый токен (после prefill, `do_lm_head -> argmax`) приходит как `index=0`,
+  затем каждый токен decode-шага; в батчевом decode-шаге колбэк вызывается для
+  каждого запроса батча, порядок событий внутри запроса — по `index`.
+- `done` — тот же JSON, что и non-stream ответ: `{text, token_ids, prompt_tokens, ms,
+  ms_per_token, tokens_per_s, stop_reason, batch_size, ttft_ms}`. Для streaming
+  `ttft_ms` измерен по фактическому времени первого токена от прихода запроса.
+- `error` — `{"error": "..."}` при ошибке планировщика/пайплайна уже после старта
+  потока (500 в батче) или при переполнении очереди событий; после `error` соединение
+  закрывается, `done` не приходит.
+
+Ошибки до старта потока возвращаются как JSON: 400 (валидация тела/промпта),
+503 + `Retry-After: 1` (очередь запросов заполнена или сервер останавливается),
+413/404/405/500 — как у non-stream. `/health` во время стрима отвечает сразу.
+
+Пример:
+
+```bash
+curl -N -s http://127.0.0.1:8000/generate -H 'Content-Type: application/json' \
+  -d '{"prompt":"The capital of France is","max_new_tokens":16,"stream":true}'
+```
+
+```python
+import json, http.client
+c = http.client.HTTPConnection('127.0.0.1', 8000, timeout=120)
+c.request('POST', '/generate', json.dumps({'prompt': '2 + 2 =',
+          'max_new_tokens': 16, 'stream': True}),
+          {'Content-Type': 'application/json'})
+r = c.getresponse()
+ev, data = None, []
+for line in r.fp:
+    s = line.decode().rstrip('\r\n')
+    if s.startswith('event: '): ev = s[7:]
+    elif s.startswith('data: '): data.append(s[6:])
+    elif s == '' and ev:
+        d = json.loads('\n'.join(data))
+        if ev == 'token': print(d['index'], d['token_id'], d['text'], end='', flush=True)
+        if ev in ('done', 'error'):
+            print('\n', ev, d)
+            break
+        ev, data = None, []
+```
+
+Устройство и ограничения стрима:
+
+- **Один воркер/батч**: все streaming-запросы батча считаются одним
+  `run_schedule_svc(..., on_token=...)`; HTTP-поток каждого запроса только читает
+  свою `queue.Queue` и пишет в сокет. Токены приходят по мере генерации батча, а не
+  пачкой в конце (для `refill`: токены всех запросов, попавших в батч).
+- **Очередь событий**: у каждого stream-запроса своя ограниченная очередь
+  (`stream_queue_size`, по умолчанию 1024 ≥ `max_new_tokens_limit`+служебные события).
+  Воркер пишет `put_nowait` и никогда не блокируется на медленном клиенте; при
+  переполнении запрос помечается `overflow`, дальнейшие события для него отбрасываются,
+  обработчик дописывает `event: error` и закрывает соединение (остальные запросы батча
+  не страдают). Меньший лимит очереди допустим, но тогда даже нормальный клиент может
+  получить overflow, если не успевает читать.
+- **Обрыв клиента**: `BrokenPipe/ConnectionReset/OSError` при записи помечают запрос
+  `cancelled` и закрывают его поток; воркер продолжает текущий батч (запрос
+  досчитывается в батче, его события больше не ставятся в очередь), остальные запросы
+  и последующие вызовы работают. Отдельной отмены генерации внутри батча нет.
+- **Таймаут сокета** 30 с (как у `http_server.py`) действует на запись/чтение;
+  долгая пауза между токенами >30 с может закрыть соединение.
+- SSE-события идут только в одном направлении (HTTP keep-alive не используется,
+  `Connection: close`), авторизация/TLS — как у всего сервера (нет).
+
+Замеры стрима (локально Windows 11, Ryzen 5 5500U, fp32 KV, `--threads 6 --batch-size 8
+--max-wait-ms 250`, 8 одновременных запросов, `G=12`, 96 токенов; время клиента):
+
+| режим | wall | total p50 | total max | TTFT p50 | batch_size |
+|---|---|---|---|---|---|
+| batched non-stream | 4070 ms | 4066 ms | 4067 ms | — | 8 |
+| batched SSE | 3837 ms | 3831 ms | 3832 ms | 986 ms | 8 |
+| single-worker `http_server.py` SSE | 13233 ms | 8332 ms | 13230 ms | 7437 ms | 1 |
+
+Токены во всех трёх режимах совпали; streaming в батчевом сервере не замедляет
+генерацию (в пределах шума) и даёт первый токен сильно раньше завершения батча;
+serial-сервер отдаёт первый токен последнего запроса только после ~7.4 с ожидания.
 
 ## Согласованность с `Runtime.generate`
 
@@ -274,16 +356,18 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
   `/health` во время занятого батча; переполнение очереди → 503 + `Retry-After`;
   ошибка планировщика → 500 и воркер жив; обрыв клиента во время батча не ломает воркер;
   `stop()` завершает текущий батч, ожидающим отдаёт 503; `stop_reason=eos`;
-  коды 400/404/405/413, `stream=true` → 400, лимиты `max_S`/`cap`, отсутствие
-  `Content-Length`.
+  коды 400/404/405/413, лимиты `max_S`/`cap`, отсутствие `Content-Length`;
+  streaming (SSE) — в `server/test_batched_stream.py` (см. «Что проверено»).
 - real (модель + DLL + gcc): `/health`; greedy `token_ids`/`text`/`prompt_tokens`/
   `stop_reason` совпадают с `Runtime.generate` на 4 промптах с `add_bos=true` и одном
   с `add_bos=false` (G=8); 8 одновременных запросов батчатся (batch_size ≥ 2) и
-  совпадают с `Runtime.generate`; лимиты `max_S`/`cap` → 400, `stream=true` → 400.
+  совпадают с `Runtime.generate`; лимиты `max_S`/`cap` → 400.
 
 ## Ограничения
 
-- **Нет real-time стриминга:** `stream=true` → 400; SSE только в `http_server.py`.
+- **SSE только в `/generate` батчевого сервера:** `stream=true` работает как описано в
+  «Потоковый режим»; отдельного endpoint/отмены генерации нет, события одного
+  запроса буферизуются в ограниченной очереди (см. выше).
 - **Только greedy:** нет сэмплирования/температуры/top-p/сида; число потоков только
   на весь сервер (`--threads`).
 - **Контекст:** `max_S=192` токена (включая BOS) на промпт; `prompt + max_new_tokens + 1
@@ -295,7 +379,11 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
   в лимит не входит. Приоритетов/отмены нет.
 - **Обрыв клиента:** запрос уже в батче не отменяется (воркер его досчитывает), результат
   просто некому отправить; воркер и остальные запросы не страдают. Ожидающий запрос
-  отменённого клиента тоже будет обработан.
+  отменённого клиента тоже будет обработан. Для streaming обработчик помечает запрос
+  `cancelled` и перестаёт писать события, но генерация в батче досчитывается.
+- **Медленный streaming-клиент:** очередь событий на запрос ограничена
+  (`stream_queue_size=1024`); при переполнении — `event: error` и закрытие соединения,
+  воркер при этом не блокируется и остальной батч не страдает.
 - **Один процесс = одна модель**, без горячей перезагрузки; `--model-dir` меняет
   `LUT_BITNET_MODEL_DIR` в процессе.
 - **Нет auth/TLS/CORS** — только localhost/доверенная сеть или reverse proxy.
@@ -312,6 +400,20 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
 
 Проверено локально (Windows 11, gcc 15.2, Python 3.10, fp32 KV):
 - `server/test_batched.py` — все mock- и real-тесты; `server/test_http.py` — не сломан.
+- streaming: `server/test_batched_stream.py` — mock-тесты (SSE-формат, порядок `index`,
+  инкрементальность, 400/503 JSON до старта, `error` в процессе, обрыв клиента,
+  переполнение очереди, смешанные stream/non-stream в одном батче) + real-тесты
+  (4 одновременных stream-запроса, токены/текст совпадают с `Runtime.generate` и
+  non-stream batched, первый токен приходит до конца батча, обрыв одного клиента не
+  ломает остальных); вместе с `test_batched.py` — 29 passed.
+- `service/test_lanes.py` — bit-exact B1..B4; `service/service.py selftest --threads 6`
+  (fp32 и bf16) — `ALL_OK: True` на Windows и в Docker Linux. Попутно исправлен баг
+  bf16 `gen_single_fast`: в `service/bitnet_service.c` локальный `BnLmArg` не
+  инициализировал новые поля `Q`/`scales` после добавления int8 `lm_head` (мусорный
+  указатель → access violation); теперь `Q=NULL`, `scales=NULL`.
+- Docker (`lut-bitnet-test`, Ubuntu 24.04): `python3 build.py` + `service/service.py
+  build`, затем `pytest server/test_batched.py server/test_batched_stream.py -q` —
+  **29 passed** (94.9 с, включая real-тесты); mock-часть стрима — 9 passed (10.5 с).
 - живой сервер (`curl`/urllib), 8 одновременных запросов, замеры `bench_batched.py`.
 - `refill` vs `static` на R=8/B=4 и R=16/B=8 (см. таблицу).
 
@@ -320,8 +422,8 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
 build`, затем `python3 -m pytest server/test_batched.py -q` → **17 passed** (50.4 с,
 включая real-тесты с моделью); на Windows `server/test_batched.py` — 17 passed (38.4 с),
 `server/test_http.py` — 9 passed (14.9 с). Живой CLI-сервер на Windows: `/health` 200,
-`/generate` 200 (`batch_size=1`, `text=" Paris. ..."`), `stream=true` → 400, `curl.exe /health`
-→ 200.
+`/generate` 200 (`batch_size=1`, `text=" Paris. ..."`), `curl.exe /health` → 200.
+(`stream=true` теперь SSE, см. выше; старый 400-тест удалён.)
 
 Не проверено / ограничения замеров:
 - bf16-KV для батчевого сервера не бенчмаркался (только fp32; bf16 проверен в
@@ -330,5 +432,6 @@ build`, затем `python3 -m pytest server/test_batched.py -q` → **17 passed
   парные/повторные на одном хосте (Ryzen 5 5500U), не гарантия на другой машине.
 - Нет длительного нагрузочного/soak-теста, профиля с EOS-ранними остановками и
   смешанным реальным трафиком, нет проверки на нескольких клиентах/прокси.
-- Отмена запроса при обрыве клиента не реализована (запрос досчитывается в батче).
+- Отмена запроса при обрыве клиента не реализована (запрос досчитывается в батче);
+  для streaming только прекращается постановка событий в очередь.
 - Нет TLS/auth/лимитов частоты; не проверялась работа за reverse proxy.

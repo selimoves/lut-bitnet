@@ -722,13 +722,16 @@ POLICIES = ("static", "continuous", "refill", "decode-priority")
 
 
 def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_size=64, nthreads=12,
-                     cache=None, eos=EOS, verbose=False, policy=None, admit_order="fifo"):
+                     cache=None, eos=EOS, verbose=False, policy=None, admit_order="fifo",
+                     on_token=None):
     """static = wait until the current batch drains (no decode while any batch member is in
     prefill); continuous = admit on free slot, one prefill chunk + decode batch per iteration;
     refill = admit on free slot, prefills only in decode-free steps (no mixing);
     decode-priority = admit on free slot, decode active first, prefill only when no decoders.
     chunk_size <= 0 means full prompt (no chunking).
-    admit_order: fifo or longest (queue by max_new_tokens descending, LPT)."""
+    admit_order: fifo or longest (queue by max_new_tokens descending, LPT).
+    on_token(req_idx, token_id, info) is called for every generated token in order;
+    info = {phase, step, pos, token_index, done, t}. Callback errors are swallowed."""
     if policy is None:
         policy = mode
     assert policy in POLICIES, policy
@@ -755,6 +758,16 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
     mixed_iters = 0
     cache_hits = 0
     it = 0
+
+    def emit(st, tok, phase, now):
+        if on_token is None:
+            return
+        try:
+            on_token(st.idx, tok, {"phase": phase, "step": it, "pos": st.pos,
+                                   "token_index": len(st.gen) - 1, "done": st.done,
+                                   "t": now})
+        except Exception as e:
+            log("[sched] on_token failed: %s: %s" % (type(e).__name__, e))
 
     def admit(st, now):
         nonlocal cache_hits
@@ -827,6 +840,7 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
                 if len(pre_st.gen) >= pre_st.G or (eos is not None and tok == eos):
                     pre_st.done = True
                     pre_st.finish_time = now
+                emit(pre_st, tok, "prefill", now)
             did_pre = True
         if decode_reqs:
             slots = [st.slot for st in decode_reqs]
@@ -850,6 +864,7 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
                 if len(st.gen) >= st.G or (eos is not None and tok == eos):
                     st.done = True
                     st.finish_time = now
+                emit(st, tok, "decode", now)
         if did_pre and decode_reqs:
             mixed_iters += 1
         done_now = [st for st in active if st.done]

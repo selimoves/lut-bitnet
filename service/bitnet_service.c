@@ -598,7 +598,8 @@ BN_API void bitnet_svc_decode_step_pool_bf16(
     if (do_lm_head) {
         rmsnorm_f32(h, final_norm, x, hidden, eps, 1);
         round_bf16_row(x, xb, hidden);
-        BnLmArg la; la.W = W; la.xb = xb; la.y = logits; la.K = hidden; la.V = V;
+        BnLmArg la; la.W = W; la.Q = NULL; la.scales = NULL; la.xb = xb; la.y = logits;
+        la.K = hidden; la.V = V;
         bn_pool_run(bn_task_lm, &la, nt);
     }
     BN_FREE(xb);

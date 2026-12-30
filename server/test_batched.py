@@ -52,10 +52,11 @@ class FakeEngine:
 class FakeScheduler:
     """Stand-in for service.run_schedule_svc: deterministic tokens from prompt ids."""
 
-    def __init__(self, delay=0.0, block=False, fail_times=0):
+    def __init__(self, delay=0.0, block=False, fail_times=0, token_delay=0.0):
         self.delay = delay
         self.block = block
         self.fail_times = fail_times
+        self.token_delay = token_delay
         self.gate = threading.Event()
         self.started = threading.Event()
         self.calls = []
@@ -79,9 +80,18 @@ class FakeScheduler:
             if self.fail_times > 0:
                 self.fail_times -= 1
                 raise RuntimeError('scheduler boom')
+        on_token = kw.get('on_token')
         rows = []
         for i, (p, g) in enumerate(zip(prompts, Gs)):
             gen = self.gen_for(p, g)
+            if on_token is not None:
+                for j, tok in enumerate(gen):
+                    if self.token_delay:
+                        time.sleep(self.token_delay)
+                    on_token(i, tok, {'phase': 'prefill' if j == 0 else 'decode',
+                                      'step': j, 'pos': len(p) + j, 'token_index': j,
+                                      'done': j == len(gen) - 1,
+                                      't': time.perf_counter()})
             rows.append({
                 'idx': i, 'prompt_tokens': len(p), 'max_new_tokens': g,
                 'gen_tokens': len(gen), 'gen': gen, 'hit_tokens': 0,
@@ -154,9 +164,6 @@ def test_validation_error_codes():
             assert st == 400 and 'error' in d, body
         st, _, d = post_json(base, None, raw=b'{bad json')
         assert st == 400 and 'error' in d
-        # stream=true -> 400 with a hint to use http_server.py
-        st, _, d = post_json(base, {'prompt': 'hello', 'max_new_tokens': 2, 'stream': True})
-        assert st == 400 and 'http_server.py' in d['error']
         # prompt > max_S (192 tokens with BOS)
         st, _, d = post_json(base, {'prompt': 'x' * 200, 'max_new_tokens': 2})
         assert st == 400 and 'max_S=192' in d['error']
@@ -533,6 +540,4 @@ def test_real_prompt_limits_400(real_env):
     assert 160 <= n <= 192
     st, _, d = post_json(base, {'prompt': prompt, 'max_new_tokens': 64})
     assert st == 400 and 'cap 224' in d['error']
-    st, _, d = post_json(base, {'prompt': prompt, 'max_new_tokens': 4,
-                                'stream': True})
-    assert st == 400 and 'http_server.py' in d['error']
+    # stream=true is now accepted (SSE); see test_batched_stream.py

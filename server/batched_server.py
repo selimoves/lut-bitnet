@@ -3,8 +3,10 @@
 ThreadingHTTPServer handlers validate requests and enqueue them; one worker thread
 collects up to --batch-size requests (or waits --max-wait-ms) and runs
 service.run_schedule_svc(policy="refill", chunk_size=0, admit_order="longest") on one
-SvcEngine (KV slot pool + optional PrefixKVCache). Each HTTP handler blocks on its
-Event and returns one JSON response after the batch is done.
+SvcEngine (KV slot pool + optional PrefixKVCache). Non-stream handlers block on an
+Event and return one JSON response after the batch is done; stream handlers read a
+per-request bounded event queue fed by service.run_schedule_svc(on_token=...) and
+write SSE as tokens are generated (worker never blocks on a slow client).
 
 Endpoints:
   GET  /health   -> {"status":"ok","batched":true,"queue":N,"busy_batch":N,
@@ -13,7 +15,8 @@ Endpoints:
                                "add_bos": bool = true, "stream": bool = false}
        stream=false: JSON {text, token_ids, prompt_tokens, ms, ms_per_token,
                            tokens_per_s, stop_reason, batch_size, ttft_ms}
-       stream=true : 400 (no real-time streaming in batched mode; use http_server.py)
+       stream=true : SSE (text/event-stream), events: token, done, error;
+                     token data {index, token_id, text}; done data = same JSON as stream=false
 
 Greedy only; one model/process; no auth/TLS. Queue overflow -> 503.
 Run: python server/batched_server.py --host 127.0.0.1 --port 8000 --threads 6 \
@@ -21,6 +24,7 @@ Run: python server/batched_server.py --host 127.0.0.1 --port 8000 --threads 6 \
 """
 import argparse
 import os
+import queue
 import sys
 import threading
 import time
@@ -54,9 +58,11 @@ class RequestFailed(Exception):
 
 
 class _Request:
-    __slots__ = ('ids', 'max_new_tokens', 'arrival', 'event', 'result', 'error', 'status')
+    __slots__ = ('ids', 'max_new_tokens', 'arrival', 'event', 'result', 'error', 'status',
+                 'stream', 'q', 'cancelled', 'overflow', 'n_tok', 'first_tok_time',
+                 'gen_so_far', 'decoded')
 
-    def __init__(self, ids, max_new_tokens):
+    def __init__(self, ids, max_new_tokens, stream=False, queue_size=0):
         self.ids = ids
         self.max_new_tokens = int(max_new_tokens)
         self.arrival = time.perf_counter()
@@ -64,13 +70,21 @@ class _Request:
         self.result = None
         self.error = None
         self.status = 200
+        self.stream = bool(stream)
+        self.q = queue.Queue(maxsize=max(1, int(queue_size))) if stream else None
+        self.cancelled = False
+        self.overflow = False
+        self.n_tok = 0
+        self.first_tok_time = None
+        self.gen_so_far = []
+        self.decoded = ''
 
 
 class BatchedApp:
     def __init__(self, engine, tokenizer, threads=6, batch_size=8, max_wait_ms=40,
                  max_new_tokens_limit=256, max_queue=64, kv_dtype='fp32',
                  policy='refill', admit_order='longest', cache=None, schedule_fn=None,
-                 version=SERVER_VERSION, eos_id=EOS_ID, bos_id=BOS_ID):
+                 version=SERVER_VERSION, eos_id=EOS_ID, bos_id=BOS_ID, stream_queue_size=1024):
         self.engine = engine
         self.tokenizer = tokenizer
         self.threads = int(threads)
@@ -86,6 +100,7 @@ class BatchedApp:
         self.version = version
         self.eos_id = int(eos_id)
         self.bos_id = int(bos_id)
+        self.stream_queue_size = int(stream_queue_size)
         self.max_S = int(getattr(engine, 'max_S', 192))
         self.cap = int(getattr(engine, 'cap', 224))
         self.max_slots = int(getattr(engine, 'max_slots', 8))
@@ -141,8 +156,7 @@ class BatchedApp:
                    max(0, self.cap - len(ids) - 1)))
         return ids
 
-    def submit(self, ids, max_new_tokens):
-        req = _Request(ids, max_new_tokens)
+    def _enqueue(self, req):
         with self._cond:
             if self._stopping:
                 raise RequestFailed(503, 'server shutting down')
@@ -150,10 +164,21 @@ class BatchedApp:
                 raise QueueFull('queue is full (max %d pending requests)' % self.max_queue)
             self._pending.append(req)
             self._cond.notify_all()
+
+    def submit(self, ids, max_new_tokens):
+        req = _Request(ids, max_new_tokens)
+        self._enqueue(req)
         req.event.wait()
         if req.error is not None:
             raise RequestFailed(req.status, req.error)
         return req.result
+
+    def submit_stream(self, ids, max_new_tokens):
+        """Enqueue a streaming request; returns _Request whose q yields ('token', data)
+        and finally ('done', result). Handler must drain q; worker never blocks on it."""
+        req = _Request(ids, max_new_tokens, stream=True, queue_size=self.stream_queue_size)
+        self._enqueue(req)
+        return req
 
     # ---- worker side ------------------------------------------------------
     def _fail(self, req, status, message):
@@ -197,15 +222,48 @@ class BatchedApp:
             self.schedule_fn = sv.run_schedule_svc
         return self.schedule_fn
 
+    def _push(self, req, kind, data):
+        if req.cancelled or req.overflow:
+            return
+        try:
+            req.q.put_nowait((kind, data))
+        except queue.Full:
+            req.overflow = True
+
     def _process_batch(self, batch):
         fn = self._get_schedule_fn()
         prompts = [r.ids for r in batch]
         Gs = [r.max_new_tokens for r in batch]
+        stream_reqs = {i: r for i, r in enumerate(batch) if r.stream}
+
+        def on_token(idx, tok, info=None):
+            try:
+                req = stream_reqs.get(int(idx))
+            except (TypeError, ValueError):
+                return
+            if req is None or req.cancelled or req.overflow:
+                return
+            if req.first_tok_time is None:
+                req.first_tok_time = time.perf_counter()
+            tok = int(tok)
+            req.gen_so_far.append(tok)
+            try:
+                with self._tok_lock:
+                    full = self.tokenizer.decode(req.gen_so_far, skip_special_tokens=True)
+            except Exception:
+                full = req.decoded
+            piece = full[len(req.decoded):]
+            req.decoded = full
+            data = {'index': req.n_tok, 'token_id': tok, 'text': piece}
+            req.n_tok += 1
+            self._push(req, 'token', data)
+
         t0 = time.perf_counter()
         try:
             res = fn(self.engine, prompts, Gs, policy=self.policy,
                      batch_cap=self.batch_size, chunk_size=0, nthreads=self.threads,
-                     cache=self.cache, eos=self.eos_id, admit_order=self.admit_order)
+                     cache=self.cache, eos=self.eos_id, admit_order=self.admit_order,
+                     on_token=on_token)
         except Exception as e:
             msg = '%s: %s' % (type(e).__name__, e)
             log('batch of %d failed: %s' % (len(batch), msg))
@@ -231,7 +289,10 @@ class BatchedApp:
                 continue
             ms = max(0.0, (t_end - req.arrival) * 1000.0)
             nt = len(gen)
-            req.result = {
+            ttft_ms = (t0 - req.arrival) * 1000.0 + float(row.get('ttft_ms', 0.0))
+            if req.stream and req.first_tok_time is not None:
+                ttft_ms = (req.first_tok_time - req.arrival) * 1000.0
+            result = {
                 'text': text,
                 'token_ids': gen,
                 'prompt_tokens': int(row.get('prompt_tokens', len(req.ids))),
@@ -240,11 +301,15 @@ class BatchedApp:
                 'tokens_per_s': round(nt / (ms / 1000.0), 3) if nt and ms > 0 else 0.0,
                 'stop_reason': 'eos' if gen and gen[-1] == self.eos_id else 'length',
                 'batch_size': n,
-                'ttft_ms': round((t0 - req.arrival) * 1000.0
-                                 + float(row.get('ttft_ms', 0.0)), 3),
+                'ttft_ms': round(ttft_ms, 3),
             }
+            req.result = result
             gens.append(nt)
-            req.event.set()
+            if req.stream:
+                self._push(req, 'done', result)
+                req.event.set()
+            else:
+                req.event.set()
         log('batch B=%d gen_tokens=%s wall=%.0fms' %
             (n, gens, (t_end - t0) * 1000.0))
 
@@ -319,11 +384,7 @@ class Handler(hs.Handler):
             self._send_json(400, {'error': str(e)})
             return 400
         if params['stream']:
-            self._send_json(400, {
-                'error': 'stream=true is not supported by batched_server: responses are '
-                         'returned as one JSON document after the batch finishes; use '
-                         'server/http_server.py for SSE streaming'})
-            return 400
+            return self._generate_stream(params)
         try:
             ids = app.encode_prompt(params['prompt'], params['add_bos'],
                                     params['max_new_tokens'])
@@ -339,6 +400,52 @@ class Handler(hs.Handler):
             self._send_json(e.status, {'error': str(e)})
             return e.status
         self._send_json(200, result)
+        return 200
+
+    def _generate_stream(self, params):
+        app = self.server.app
+        try:
+            ids = app.encode_prompt(params['prompt'], params['add_bos'],
+                                    params['max_new_tokens'])
+        except hs.ValidationError as e:
+            self._send_json(400, {'error': str(e)})
+            return 400
+        try:
+            req = app.submit_stream(ids, params['max_new_tokens'])
+        except QueueFull as e:
+            self._send_json(503, {'error': str(e)}, {'Retry-After': '1'})
+            return 503
+        except RequestFailed as e:
+            self._send_json(e.status, {'error': str(e)})
+            return e.status
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'close')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.end_headers()
+        self.close_connection = True
+        try:
+            while True:
+                try:
+                    kind, data = req.q.get(timeout=0.05)
+                except queue.Empty:
+                    if req.error is not None:
+                        self._write_sse('error', {'error': req.error})
+                        break
+                    if req.overflow:
+                        self._write_sse('error', {'error': 'stream event queue overflow '
+                                                           '(client too slow)'})
+                        break
+                    continue
+                if kind == 'token':
+                    self._write_sse('token', data)
+                elif kind == 'done':
+                    self._write_sse('done', data)
+                    break
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            self._note = 'client disconnected'
+            req.cancelled = True  # worker keeps this batch; queued events are dropped
         return 200
 
 
