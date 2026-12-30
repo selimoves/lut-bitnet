@@ -16,20 +16,26 @@
 ```
 HTTP handler (ThreadingHTTPServer, поток на соединение)
   POST /generate
+    -> check_post_headers() (Content-Type/Host/Origin/API-ключ до чтения тела)
     -> parse_generate_request() (переиспользуется server/http_server.py)
     -> tokenizer.encode(prompt, add_special_tokens=False).ids
        + [128000] если add_bos=true
     -> проверки: len(ids) <= max_S (192), len(ids)+max_new_tokens+1 <= cap (224)
     -> stream=false: BatchedApp.submit(): очередь deque под Condition (max_queue=64)
-       -> ждёт threading.Event своего запроса -> один JSON
+       -> ждёт threading.Event своего запроса -> один JSON; --queue-timeout-ms
+          действует только для stream=false и только пока запрос в очереди (not in_batch),
+          по истечении — 503 "queue wait timeout exceeded" и удаление из очереди
     -> stream=true : BatchedApp.submit_stream(): та же очередь + своя queue.Queue
        (лимит stream_queue_size=1024) -> 200 text/event-stream -> читает свою очередь
-       и пишет SSE по мере генерации
+       и пишет SSE по мере генерации; обрыв клиента (select + MSG_PEEK) -> cancelled
+       (таймаута очереди для stream нет — только отмена по обрыву клиента)
   GET /health -> читает queue/busy_batch под тем же Condition, не ждёт батч
 
 Фоновый воркер (один поток, daemon):
   _collect_batch(): первый запрос из очереди + добор до batch_size
-                    (ждёт не дольше max_wait_ms); при stop() не начинает новый батч
+                    (ждёт не дольше max_wait_ms); отменённые (cancelled) запросы
+                    пропускает (503 "request cancelled") и не занимают слот;
+                    при stop() не начинает новый батч
   _process_batch():
     run_schedule_svc(engine, prompts_ids, Gs,
                      policy=refill, batch_cap=batch_size, chunk_size=0,
@@ -81,6 +87,10 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
 | `--admit-order` | `longest` | порядок допуска: `longest` (LPT по `max_new_tokens`) или `fifo` |
 | `--cache-blocks` | `64` | ёмкость `PrefixKVCache` в блоках по 16 токенов (0 = без кэша) |
 | `--prefix-len` | `0` | длина прогреваемого ChatML-префикса, 0..48 (0 = не греть; нужен кэш) |
+| `--queue-timeout-ms` | `0` | максимум ожидания в очереди до `503` для `stream=false` (0 = выключено; не действует после старта батча; stream отменяется по обрыву клиента) |
+| `--api-key` | env `LUT_BITNET_API_KEY` (или выключено) | требовать `Authorization: Bearer <key>` или `X-API-Key: <key>` для `POST /generate` |
+| `--allow-host` | `localhost,127.0.0.1,::1` | разрешённые hostname для `Host` и `Origin` (через запятую) |
+| `--max-connections` | `64` | максимум одновременных HTTP-соединений; сверх — `503` JSON |
 
 Логи пишутся в stderr: `[batched] batch B=8 gen_tokens=[...] wall=...ms`,
 `[batched] 127.0.0.1 - "POST /generate" 200  123.4ms`.
@@ -100,6 +110,15 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
 сейчас обрабатывается воркером (0, если воркер простаивает).
 
 ### `POST /generate`
+
+До чтения тела проверяются заголовки (как в `http_server.py`): `Content-Type:
+application/json` иначе `415`; `Host` в `--allow-host` иначе `403`; `Origin` (если есть)
+должен быть loopback из `--allow-host` и совпадать с `Host` по netloc либо по порту
+(например, `Host: 127.0.0.1:8000` + `Origin: http://localhost:8000`) иначе `403`; при
+заданном ключе — `Authorization: Bearer <key>` или `X-API-Key: <key>` иначе `401`. При
+ошибке заголовков ответ — JSON с кодом, `Connection: close` и `close_connection=True`
+(тело не читается, keep-alive после ошибки не используется). `GET /health` открыт без
+ключа и фильтров.
 
 Тело — JSON-объект (максимум 1 МиБ, иначе `413`):
 
@@ -151,11 +170,14 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
 | Код | Когда | Тело |
 |---|---|---|
 | `400` | некорректный JSON/типы/пустой `prompt`/`max_new_tokens` вне `1..limit`; промпт длиннее `max_S=192` (с BOS); `len(prompt_ids)+max_new_tokens+1 > cap=224`; нет/невалиден `Content-Length` | `{"error": "..."}` |
+| `401` | задан API-ключ, но нет/неверный `Authorization: Bearer` или `X-API-Key` | `{"error": "..."}` |
+| `403` | недопустимый `Host` или `Origin` (или `Origin` не совпадает с `Host`) | `{"error": "..."}` |
 | `404` | неизвестный путь | `{"error": "not found"}` |
 | `405` | известный путь с неподдерживаемым методом; заголовок `Allow` | `{"error": "method not allowed"}` |
 | `413` | `Content-Length` > 1 МиБ | `{"error": "..."}` |
+| `415` | нет или неверный `Content-Type` (`application/json` обязателен) | `{"error": "..."}` |
 | `500` | ошибка планировщика/движка в батче (всем запросам батча) | `{"error": "Type: message"}` |
-| `503` | очередь заполнена (`--max-queue`) — с `Retry-After: 1`; или сервер останавливается | `{"error": "..."}` |
+| `503` | очередь заполнена (`--max-queue`) — с `Retry-After: 1`; истёк `--queue-timeout-ms` (`"queue wait timeout exceeded"`); превышен `--max-connections` (`"too many connections"`, до создания потока); или сервер останавливается | `{"error": "..."}` |
 
 ### Потоковый режим (SSE, real-time)
 
@@ -175,9 +197,10 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
   потока (500 в батче) или при переполнении очереди событий; после `error` соединение
   закрывается, `done` не приходит.
 
-Ошибки до старта потока возвращаются как JSON: 400 (валидация тела/промпта),
-503 + `Retry-After: 1` (очередь запросов заполнена или сервер останавливается),
-413/404/405/500 — как у non-stream. `/health` во время стрима отвечает сразу.
+Ошибки до старта потока возвращаются как JSON: 400 (валидация тела/промпта), 401/403/415
+(заголовки/ключ/Host/Origin/Content-Type), 503 + `Retry-After: 1` (очередь запросов
+заполнена, превышен `--max-connections` или сервер останавливается), 413/404/405/500 — как
+у non-stream. `/health` во время стрима отвечает сразу.
 
 Пример:
 
@@ -220,14 +243,28 @@ for line in r.fp:
   обработчик дописывает `event: error` и закрывает соединение (остальные запросы батча
   не страдают). Меньший лимит очереди допустим, но тогда даже нормальный клиент может
   получить overflow, если не успевает читать.
-- **Обрыв клиента**: `BrokenPipe/ConnectionReset/OSError` при записи помечают запрос
-  `cancelled` и закрывают его поток; воркер продолжает текущий батч (запрос
-  досчитывается в батче, его события больше не ставятся в очередь), остальные запросы
-  и последующие вызовы работают. Отдельной отмены генерации внутри батча нет.
+- **Обрыв клиента**: в цикле ожидания событий обработчик проверяет закрытие сокета
+  через `select.select(..., 0.05)` + `recv(1, MSG_PEEK) == b''`; при обрыве ставит
+  `req.cancelled = True` и выходит. Если клиент оборвался до сборки батча, запрос
+  пропускается в `_collect_batch` и не попадает в `schedule_fn`; если после старта —
+  батч досчитывается, но события больше не пишутся. `BrokenPipe/ConnectionReset/OSError`
+  при записи тоже помечают запрос `cancelled`. Остальные запросы и последующие вызовы
+  работают. Отдельной отмены генерации внутри батча нет.
+- **Таймаут очереди**: `--queue-timeout-ms` ограничивает ожидание в очереди до попадания
+  в батч (`not in_batch`) только для `stream=false`; при истечении запрос удаляется из
+  очереди, помечается `cancelled` и получает `503` с `"queue wait timeout exceeded"`,
+  воркер продолжает работать. Для запроса, уже взятого в батч, таймаут не действует
+  (ложных 503 нет). Гонка «таймаут после popleft» исключена общей блокировкой Condition.
+  Для `stream=true` таймаута очереди нет: stream-запрос отменяется при обрыве клиента
+  (до батча — не попадает в планировщик).
 - **Таймаут сокета** 30 с (как у `http_server.py`) действует на запись/чтение;
   долгая пауза между токенами >30 с может закрыть соединение.
 - SSE-события идут только в одном направлении (HTTP keep-alive не используется,
-  `Connection: close`), авторизация/TLS — как у всего сервера (нет).
+  `Connection: close`). TLS нет; `--api-key`/`LUT_BITNET_API_KEY` защищает
+  `/generate`, `/health` открыт. `--max-connections` (по умолчанию 64) ограничивает
+  одновременные соединения; сверх лимита `process_request` до создания потока сразу
+  отвечает `503` JSON и закрывает соединение, семафор освобождается после завершения
+  потока.
 
 Замеры стрима (локально Windows 11, Ryzen 5 5500U, fp32 KV, `--threads 6 --batch-size 8
 --max-wait-ms 250`, 8 одновременных запросов, `G=12`, 96 токенов; время клиента):
@@ -376,18 +413,25 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
 - **Батч до 8** (`SvcEngine.max_slots=8`), `batch_size` фиксирован на процесс.
   Ожидание добора `--max-wait-ms` добавляется к latency одиночного запроса.
 - **Очередь:** до `--max-queue` ожидающих (по умолчанию 64), сверх — 503. Активный батч
-  в лимит не входит. Приоритетов/отмены нет.
+  в лимит не входит. Приоритетов нет; `--queue-timeout-ms` (по умолчанию 0 = выключено)
+  ограничивает ожидание в очереди. Отменённые stream-запросы не занимают слот батча.
 - **Обрыв клиента:** запрос уже в батче не отменяется (воркер его досчитывает), результат
-  просто некому отправить; воркер и остальные запросы не страдают. Ожидающий запрос
-  отменённого клиента тоже будет обработан. Для streaming обработчик помечает запрос
-  `cancelled` и перестаёт писать события, но генерация в батче досчитывается.
+  просто некому отправить; воркер и остальные запросы не страдают. Ожидающий streaming
+  запрос оборвавшегося клиента отменяется до батча и не попадает в планировщик;
+  ожидающий non-stream запрос отменённого клиента (до появления таймаута очереди) будет
+  обработан. Для streaming обработчик помечает запрос `cancelled` и перестаёт писать
+  события, но генерация в батче досчитывается.
 - **Медленный streaming-клиент:** очередь событий на запрос ограничена
   (`stream_queue_size=1024`); при переполнении — `event: error` и закрытие соединения,
   воркер при этом не блокируется и остальной батч не страдает.
 - **Один процесс = одна модель**, без горячей перезагрузки; `--model-dir` меняет
   `LUT_BITNET_MODEL_DIR` в процессе.
-- **Нет auth/TLS/CORS** — только localhost/доверенная сеть или reverse proxy.
-  Таймаут сокета обработчика 30 с (как в `http_server.py`); лимит тела 1 МиБ.
+- **Без TLS; API-ключ опционален.** По умолчанию ключ не задан — защита ограничена
+  проверками `Content-Type`/`Host`/`Origin` (loopback по умолчанию). Ключ задаётся
+  `--api-key`/`LUT_BITNET_API_KEY` (`Authorization: Bearer <key>` или `X-API-Key`).
+  CORS-заголовки не отдаются; чужие `Origin` отклоняются. Наружу — только через reverse
+  proxy с TLS и аутентификацией. Таймаут сокета обработчика 30 с (как в `http_server.py`);
+  лимит тела 1 МиБ; `--max-connections` (по умолчанию 64).
 - **Память:** `SvcEngine` (KV-пул 262.5 МиБ fp32 / 131.25 МиБ bf16) + `PrefixKVCache`
   (64 блока: ~157 МБ fp32 / ~79 МБ bf16) + кэши LUT-кодов; пик RSS на замерах ~1.3–1.4 ГБ
   (больше, чем ~1.1 ГБ у `http_server.py`), подробности в таблице.
@@ -405,7 +449,8 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
   переполнение очереди, смешанные stream/non-stream в одном батче) + real-тесты
   (4 одновременных stream-запроса, токены/текст совпадают с `Runtime.generate` и
   non-stream batched, первый токен приходит до конца батча, обрыв одного клиента не
-  ломает остальных); вместе с `test_batched.py` — 29 passed.
+  ломает остальных, 401/403/415/503 и keep-alive; вместе с `test_http.py` и
+  `test_batched.py` — 46 passed (Windows, с моделью; mock-часть — 35 passed).
 - `service/test_lanes.py` — bit-exact B1..B4; `service/service.py selftest --threads 6`
   (fp32 и bf16) — `ALL_OK: True` на Windows и в Docker Linux. Попутно исправлен баг
   bf16 `gen_single_fast`: в `service/bitnet_service.c` локальный `BnLmArg` не
@@ -413,7 +458,8 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
   указатель → access violation); теперь `Q=NULL`, `scales=NULL`.
 - Docker (`lut-bitnet-test`, Ubuntu 24.04): `python3 build.py` + `service/service.py
   build`, затем `pytest server/test_batched.py server/test_batched_stream.py -q` —
-  **29 passed** (94.9 с, включая real-тесты); mock-часть стрима — 9 passed (10.5 с).
+  **29 passed** на момент до Block 3 (94.9 с, включая real-тесты); после Block 3
+  Linux-прогон не повторялся (Windows: 46 passed).
 - живой сервер (`curl`/urllib), 8 одновременных запросов, замеры `bench_batched.py`.
 - `refill` vs `static` на R=8/B=4 и R=16/B=8 (см. таблицу).
 
@@ -432,6 +478,7 @@ build`, затем `python3 -m pytest server/test_batched.py -q` → **17 passed
   парные/повторные на одном хосте (Ryzen 5 5500U), не гарантия на другой машине.
 - Нет длительного нагрузочного/soak-теста, профиля с EOS-ранними остановками и
   смешанным реальным трафиком, нет проверки на нескольких клиентах/прокси.
-- Отмена запроса при обрыве клиента не реализована (запрос досчитывается в батче);
-  для streaming только прекращается постановка событий в очередь.
-- Нет TLS/auth/лимитов частоты; не проверялась работа за reverse proxy.
+- Отмена запроса уже в батче не реализована (запрос досчитывается в батче);
+  для streaming прекращается постановка событий в очередь, а оборвавшийся до батча
+  stream-запрос отменяется и в планировщик не попадает.
+- Нет TLS/лимитов частоты; API-ключ опционален; не проверялась работа за reverse proxy.

@@ -20,7 +20,7 @@ if ROOT not in sys.path:
 from server import batched_server as bs  # noqa: E402
 from server.test_batched import (  # noqa: E402
     FakeEngine, FakeScheduler, FakeTokenizer, _service_available, expected_ids,
-    running_batched)
+    running_batched, wait_until)
 from server.test_http import http_req, post_json  # noqa: E402
 
 
@@ -305,6 +305,44 @@ def test_stream_slow_client_queue_overflow_is_reported():
         st, _, events = stream_request(host, port, {'prompt': 'next', 'max_new_tokens': 2,
                                                     'stream': True})
         assert st == 200 and not errors_of(events)
+
+
+def test_stream_disconnect_while_queued_never_reaches_scheduler():
+    sched = FakeScheduler(block=True)
+    with running_batched(sched, threads=2, batch_size=1, max_wait_ms=10,
+                         max_queue=4) as (httpd, host, port, base):
+        out1 = []
+        t1 = threading.Thread(target=lambda: out1.append(
+            post_json(base, {'prompt': 'first', 'max_new_tokens': 2})))
+        t1.start()
+        assert sched.started.wait(5)
+        body = json.dumps({'prompt': 'drop queued', 'max_new_tokens': 2,
+                           'stream': True}).encode('utf-8')
+        s = socket.create_connection((host, port), timeout=5)
+        s.sendall(b'POST /generate HTTP/1.1\r\nHost: localhost\r\n'
+                  b'Content-Type: application/json\r\n'
+                  b'Content-Length: %d\r\n\r\n' % len(body) + body)
+        try:
+            s.recv(1024)
+        except OSError:
+            pass
+        s.close()
+        assert wait_until(lambda: bool(httpd.app._pending) and
+                          httpd.app._pending[0].cancelled, timeout=5)
+        sched.gate.set()
+        t1.join(10)
+        assert out1 and out1[0][0] == 200
+        assert wait_until(lambda: len(httpd.app._pending) == 0, timeout=5)
+        time.sleep(0.1)
+        assert len(sched.calls) == 1
+        dropped = [10 + (ord(c) % 90) for c in 'drop queued']
+        assert all(p not in sched.calls[0]['prompts'] for p in
+                   (dropped, [bs.BOS_ID] + dropped))
+        st, _, d = post_json(base, {'prompt': 'after', 'max_new_tokens': 2})
+        assert st == 200 and d['token_ids'] == expected_ids('after', 2)[0]
+        assert len(sched.calls) == 2
+        st, _, _ = http_req(base, 'GET', '/health')
+        assert st == 200
 
 
 def test_stream_nonstream_requests_mix():

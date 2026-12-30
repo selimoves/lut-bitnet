@@ -9,11 +9,15 @@ Endpoints:
 
 Single-worker: one Runtime is loaded once; /generate requests are serialized with a
 threading.Lock (health does not take the lock and answers while generation is busy).
-Greedy decoding only (no sampling/temperature); one model per process; no auth/TLS.
+Greedy decoding only (no sampling/temperature); one model per process.
+POST /generate requires Content-Type: application/json, a loopback Host (or --allow-host),
+matching Origin if sent, and an API key if --api-key/LUT_BITNET_API_KEY is set.
+No TLS; /health is open.
 
 Run:  python server/http_server.py --host 127.0.0.1 --port 8000 --threads 6 [--model-dir ...]
 """
 import argparse
+import hmac
 import json
 import os
 import sys
@@ -35,6 +39,7 @@ except Exception:  # pragma: no cover - lut_bitnet is present in this repo
 MODEL_NAME = 'bitnet-2b4t'
 MAX_BODY_BYTES = 1 << 20  # 1 MiB
 ROUTES = {'/health': ('GET',), '/generate': ('POST',)}
+DEFAULT_ALLOWED_HOSTS = frozenset({'localhost', '127.0.0.1', '::1'})
 
 
 class ValidationError(ValueError):
@@ -43,6 +48,71 @@ class ValidationError(ValueError):
 
 class PayloadTooLarge(ValidationError):
     pass
+
+
+class HeaderError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = int(status)
+
+
+def _parse_authority(value):
+    """'host[:port]' / '[v6]:port' -> (lowercase hostname, port) or (None, None)."""
+    if not value:
+        return None, None
+    value = value.strip()
+    if not value or any(ch in value for ch in '/?#@ \t\r\n'):
+        return None, None
+    try:
+        parts = urlsplit('//' + value)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None, None
+    return (host.lower() if host else None), port
+
+
+def _parse_allowed_hosts(value):
+    if not value:
+        return set(DEFAULT_ALLOWED_HOSTS)
+    hosts = {h.strip().lower() for h in value.split(',') if h.strip()}
+    return hosts or set(DEFAULT_ALLOWED_HOSTS)
+
+
+def check_post_headers(headers, api_key=None, allowed_hosts=DEFAULT_ALLOWED_HOSTS):
+    """Validate POST /generate headers before reading the body. Raises HeaderError."""
+    allowed = {str(h).lower() for h in (allowed_hosts or DEFAULT_ALLOWED_HOSTS)}
+    ctype = headers.get('Content-Type') or ''
+    if ctype.split(';', 1)[0].strip().lower() != 'application/json':
+        raise HeaderError(415, 'Content-Type must be application/json')
+    host_raw = (headers.get('Host') or '').strip()
+    host_name, host_port = _parse_authority(host_raw)
+    if host_name is None or host_name not in allowed:
+        raise HeaderError(403, 'Host is not allowed')
+    origin = headers.get('Origin')
+    if origin:
+        try:
+            ou = urlsplit(origin.strip())
+            oh = (ou.hostname or '').lower()
+            op = ou.port
+        except ValueError:
+            raise HeaderError(403, 'Origin is not allowed')
+        if op is None:
+            op = 443 if ou.scheme == 'https' else 80 if ou.scheme == 'http' else None
+        if not oh or oh not in allowed:
+            raise HeaderError(403, 'Origin is not allowed')
+        if (ou.netloc or '').lower() != host_raw.lower() and not (
+                op is not None and host_port is not None and op == host_port):
+            raise HeaderError(403, 'Origin does not match Host')
+    if api_key:
+        key = str(api_key).encode('utf-8')
+        auth = headers.get('Authorization') or ''
+        bearer = auth[7:] if auth[:7].lower() == 'bearer ' else ''
+        xkey = headers.get('X-API-Key') or ''
+        if not any(c and hmac.compare_digest(c.encode('utf-8'), key)
+                   for c in (bearer, xkey)):
+            raise HeaderError(401, 'API key required')
+    return None
 
 
 def parse_generate_request(raw, max_new_tokens_limit, max_body_bytes=MAX_BODY_BYTES):
@@ -86,21 +156,67 @@ def stats_payload(res):
 
 
 class App:
-    def __init__(self, runtime, threads=6, max_new_tokens_limit=256, version=RUNTIME_VERSION):
+    def __init__(self, runtime, threads=6, max_new_tokens_limit=256, version=RUNTIME_VERSION,
+                 api_key=None, allowed_hosts=None, max_connections=64):
         self.runtime = runtime
         self.threads = int(threads)
         self.max_new_tokens_limit = int(max_new_tokens_limit)
         self.version = version
         self.gen_lock = threading.Lock()
+        self.api_key = api_key or None
+        self.allowed_hosts = {str(h).lower()
+                              for h in (allowed_hosts or DEFAULT_ALLOWED_HOSTS)}
+        self.max_connections = max(1, int(max_connections))
 
 
-class LutHTTPServer(ThreadingHTTPServer):
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, addr, handler, max_connections=64):
+        self.max_connections = max(1, int(max_connections))
+        self._conn_sem = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(addr, handler)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            body = json.dumps({'error': 'too many connections'}).encode('utf-8')
+            try:
+                request.sendall(
+                    b'HTTP/1.1 503 Service Unavailable\r\n'
+                    b'Content-Type: application/json; charset=utf-8\r\n'
+                    b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n'
+                    b'Connection: close\r\n\r\n' + body)
+                # Drain briefly so closing with an unread request body does not RST
+                # the response away on Windows.
+                request.settimeout(0.05)
+                drained = 0
+                while drained < 65536:
+                    chunk = request.recv(4096)
+                    if not chunk:
+                        break
+                    drained += len(chunk)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
+class LutHTTPServer(BoundedThreadingHTTPServer):
     def __init__(self, addr, app):
         self.app = app
-        super().__init__(addr, Handler)
+        super().__init__(addr, Handler, max_connections=app.max_connections)
 
     def handle_error(self, request, client_address):
         # Client hangs up (RST / broken pipe) are routine, not server errors.
@@ -226,6 +342,13 @@ class Handler(BaseHTTPRequestHandler):
     def _generate(self):
         app = self.server.app
         try:
+            check_post_headers(self.headers, api_key=getattr(app, 'api_key', None),
+                               allowed_hosts=getattr(app, 'allowed_hosts', DEFAULT_ALLOWED_HOSTS))
+        except HeaderError as e:
+            self.close_connection = True
+            self._send_json(e.status, {'error': str(e)}, {'Connection': 'close'})
+            return e.status
+        try:
             raw = self._read_body()
             params = parse_generate_request(raw, app.max_new_tokens_limit)
         except PayloadTooLarge as e:
@@ -310,9 +433,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def create_server(runtime, host='127.0.0.1', port=8000, threads=6,
-                  max_new_tokens_limit=256, version=RUNTIME_VERSION):
+                  max_new_tokens_limit=256, version=RUNTIME_VERSION,
+                  api_key=None, allowed_hosts=None, max_connections=64):
     app = App(runtime, threads=threads, max_new_tokens_limit=max_new_tokens_limit,
-              version=version)
+              version=version, api_key=api_key, allowed_hosts=allowed_hosts,
+              max_connections=max_connections)
     return LutHTTPServer((host, int(port)), app)
 
 
@@ -324,6 +449,13 @@ def build_parser():
     ap.add_argument('--model-dir', default=None,
                     help='model dir (default: LUT_BITNET_MODEL_DIR or models/_cache/bitnet-2b4t)')
     ap.add_argument('--max-new-tokens-limit', type=int, default=256)
+    ap.add_argument('--api-key', default=os.environ.get('LUT_BITNET_API_KEY') or None,
+                    help='require Bearer/X-API-Key auth on /generate (default: env LUT_BITNET_API_KEY)')
+    ap.add_argument('--allow-host', default=None,
+                    help='comma-separated allowed Host/Origin hostnames '
+                         '(default: localhost,127.0.0.1,::1)')
+    ap.add_argument('--max-connections', type=int, default=64,
+                    help='max concurrent HTTP connections (excess gets 503 JSON)')
     return ap
 
 
@@ -331,6 +463,9 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.max_new_tokens_limit < 1:
         print('--max-new-tokens-limit must be >= 1', file=sys.stderr)
+        return 2
+    if args.max_connections < 1:
+        print('--max-connections must be >= 1', file=sys.stderr)
         return 2
     from lut_bitnet import Runtime
     try:
@@ -340,7 +475,10 @@ def main(argv=None):
         return 1
     httpd = None
     try:
-        httpd = create_server(rt, args.host, args.port, args.threads, args.max_new_tokens_limit)
+        httpd = create_server(rt, args.host, args.port, args.threads, args.max_new_tokens_limit,
+                              api_key=args.api_key,
+                              allowed_hosts=_parse_allowed_hosts(args.allow_host),
+                              max_connections=args.max_connections)
         host, port = httpd.server_address[:2]
         print('lut-bitnet HTTP server v%s on http://%s:%s (single-worker, threads=%d)'
               % (SERVER_VERSION, host, port, args.threads), file=sys.stderr, flush=True)

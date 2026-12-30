@@ -21,6 +21,9 @@ python server\http_server.py --host 127.0.0.1 --port 8000 --threads 6
 | `--threads` | `6` | потоки ядра на запрос (1..16; 6 или 12 рекомендуется) |
 | `--model-dir` | env `LUT_BITNET_MODEL_DIR` или `models/_cache/bitnet-2b4t` | каталог модели |
 | `--max-new-tokens-limit` | `256` | верхняя граница `max_new_tokens` |
+| `--api-key` | env `LUT_BITNET_API_KEY` (или выключено) | требовать `Authorization: Bearer <key>` или `X-API-Key: <key>` для `POST /generate` |
+| `--allow-host` | `localhost,127.0.0.1,::1` | разрешённые hostname для `Host` и `Origin` (через запятую) |
+| `--max-connections` | `64` | максимум одновременных соединений; сверх — `503` JSON |
 
 Путь к DLL: `build/bitnet_lut.dll` или env `LUT_BITNET_DLL`.
 Остановка: `Ctrl+C` (сервер закрывает сокет и вызывает `Runtime.close()`).
@@ -33,12 +36,24 @@ python server\http_server.py --host 127.0.0.1 --port 8000 --threads 6
 ### `GET /health`
 
 Не берёт блокировку генерации, отвечает даже во время занятого `/generate`.
+Открыт без API-ключа, `Content-Type` и `Host`/`Origin`-фильтра.
 
 ```json
 {"status": "ok", "model": "bitnet-2b4t", "threads": 6, "version": "10.0"}
 ```
 
 ### `POST /generate`
+
+До чтения тела проверяются заголовки (иначе JSON с кодом и `Connection: close`,
+соединение не переиспользуется):
+
+- `Content-Type` media type (до `;`) должен быть `application/json` — иначе `415`;
+- `Host` hostname (lowercase, без порта, IPv6 в `[]`) должен входить в `--allow-host`
+  (по умолчанию только loopback) — иначе `403`;
+- если есть `Origin`: его hostname тоже должен быть в `--allow-host`, а `netloc`/порт
+  совпадать с `Host` — иначе `403` (защита от DNS rebinding);
+- если задан `--api-key`/`LUT_BITNET_API_KEY`: нужен `Authorization: Bearer <key>`
+  или `X-API-Key: <key>` (сравнение через `hmac.compare_digest`) — иначе `401`.
 
 Тело — JSON-объект (максимум 1 МиБ, иначе `413`):
 
@@ -104,10 +119,19 @@ data: {"text": " Paris. Paris is a city...", "token_ids": [12366, 13, ...], "pro
 | Код | Когда | Тело |
 |---|---|---|
 | `400` | некорректный JSON, не объект, пустой `prompt`, неверные типы/границы `max_new_tokens`, нет/невалиден `Content-Length` | `{"error": "..."}` |
+| `401` | задан API-ключ, но нет/неверный `Authorization: Bearer` или `X-API-Key` | `{"error": "..."}` |
+| `403` | недопустимый `Host` или `Origin` (или `Origin` не совпадает с `Host`) | `{"error": "..."}` |
 | `404` | неизвестный путь | `{"error": "not found"}` |
 | `405` | известный путь с неподдерживаемым методом (например `GET /generate`, `POST /health`); заголовок `Allow` | `{"error": "method not allowed"}` |
 | `413` | `Content-Length` > 1 МиБ | `{"error": "..."}` |
+| `415` | нет или неверный `Content-Type` (`application/json` обязателен) | `{"error": "..."}` |
 | `500` | ошибка модели/рантайма (например, промпт длиннее `MAX_POS`) | `{"error": "Type: message"}` |
+| `503` | превышен `--max-connections` (JSON отправляется до создания потока, соединение закрывается) | `{"error": "too many connections"}` |
+
+Ошибки заголовков (`401`/`403`/`415`) возвращаются до чтения тела с `close_connection=True`
+и заголовком `Connection: close` — keep-alive после них не используется; следующий запрос
+нужно отправлять на новом соединении. `POST /generate` с корректными заголовками может
+использовать HTTP/1.1 keep-alive.
 
 ## Примеры
 
@@ -185,13 +209,20 @@ with post({'prompt': 'Once upon a time', 'max_new_tokens': 32, 'stream': True}) 
 - **Только greedy.** Нет сэмплирования, температуры, top-p, штрафов, сида; нельзя сменить
   число потоков на запрос (только `--threads` при запуске).
 - **Одна модель на процесс**, без горячей перезагрузки.
-- **Нет auth/TLS/CORS.** Сервер рассчитан на `127.0.0.1` или доверенную локальную сеть;
-  наружу — только за reverse proxy (nginx/Caddy) с TLS, аутентификацией, лимитами и,
-  при необходимости, буферизацией SSE отключённой (`proxy_buffering off`).
-- **Лимит тела 1 МиБ** и таймаут сокета 30 с (медленный клиент обрывается). Стрим без
-  `Content-Length` держит соединение до `done`/`error`; при обрыве клиента генерация
-  останавливается на ближайшем токене (до этого момента блокировка занята).
+- **Без TLS; API-ключ опционален.** По умолчанию ключ не требуется — защита ограничена
+  проверкой `Content-Type`/`Host`/`Origin` для `POST /generate` (loopback по умолчанию).
+  Ключ задаётся `--api-key` или `LUT_BITNET_API_KEY`; `/health` всегда открыт. CORS-заголовки
+  не отдаются, чужие `Origin` отклоняются. Наружу — только за reverse proxy (nginx/Caddy)
+  с TLS, аутентификацией, лимитами и, при необходимости, буферизацией SSE отключённой
+  (`proxy_buffering off`).
+- **Лимит тела 1 МиБ**, таймаут сокета 30 с и лимит одновременных соединений
+  `--max-connections` (по умолчанию 64); при исчерпании — `503` JSON сразу из
+  `process_request`, без создания потока. Семафор освобождается после завершения потока.
+  Стрим без `Content-Length` держит соединение до `done`/`error`; при обрыве клиента
+  генерация останавливается на ближайшем токене (до этого момента блокировка занята).
 - **Нет отмены по таймауту генерации и нет очереди с приоритетами/лимитом ожидающих.**
+  Ожидающие запросы стоят в очереди за `gen_lock` без таймаута (для таймаута очереди и
+  отмены используйте батчевый сервер `server/batched_server.py`).
 - **Батчинг не подключён:** каждый запрос — отдельный B=1 проход `Runtime.generate`.
 
 ## Как позже встроить `service/SvcEngine`

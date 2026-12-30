@@ -200,11 +200,115 @@ def test_missing_content_length_400():
     with running_batched(FakeScheduler(), max_wait_ms=10) as (_, host, port, base):
         c = http.client.HTTPConnection(host, port, timeout=5)
         c.putrequest('POST', '/generate')
+        c.putheader('Content-Type', 'application/json')
         c.endheaders()
         r = c.getresponse()
         assert r.status == 400
         r.read()
         c.close()
+
+
+def test_post_header_guards_and_api_key():
+    sched = FakeScheduler()
+    body = {'prompt': 'hi', 'max_new_tokens': 2}
+    with running_batched(sched, max_wait_ms=10) as (_, host, port, base):
+        st, _, d = post_json(base, body, content_type=None)
+        assert st == 415 and 'error' in d
+        st, _, d = post_json(base, body, content_type='text/plain')
+        assert st == 415 and 'error' in d
+        st, _, d = post_json(base, body, headers={'Origin': 'http://evil.example'})
+        assert st == 403 and 'error' in d
+        c = http.client.HTTPConnection(host, port, timeout=5)
+        raw = json.dumps(body).encode()
+        c.putrequest('POST', '/generate', skip_host=True)
+        c.putheader('Host', 'evil.example')
+        c.putheader('Origin', 'http://evil.example')
+        c.putheader('Content-Type', 'application/json')
+        c.putheader('Content-Length', str(len(raw)))
+        c.endheaders(raw)
+        r = c.getresponse()
+        assert r.status == 403
+        r.read()
+        c.close()
+        st, _, d = post_json(base, body,
+                             headers={'Origin': 'http://127.0.0.1:%d' % port})
+        assert st == 200 and d['token_ids'] == expected_ids('hi', 2)[0]
+        assert len(sched.calls) == 1
+    with running_batched(FakeScheduler(), max_wait_ms=10, api_key='secret') as (_, _, _, base):
+        st, _, _ = http_req(base, 'GET', '/health')
+        assert st == 200
+        st, _, _ = post_json(base, body)
+        assert st == 401
+        st, _, _ = post_json(base, body, headers={'Authorization': 'Bearer wrong'})
+        assert st == 401
+        st, _, _ = post_json(base, body, headers={'Authorization': 'Bearer secret'})
+        assert st == 200
+        st, _, _ = post_json(base, body, headers={'X-API-Key': 'secret'})
+        assert st == 200
+
+
+def test_max_connections_1_second_gets_503():
+    sched = FakeScheduler(block=True)
+    with running_batched(sched, threads=2, batch_size=1, max_wait_ms=10,
+                         max_connections=1) as (_, _, _, base):
+        out1 = []
+        t1 = threading.Thread(target=lambda: out1.append(
+            post_json(base, {'prompt': 'first', 'max_new_tokens': 2})))
+        t1.start()
+        assert sched.started.wait(5)
+        st, _, d = post_json(base, {'prompt': 'second', 'max_new_tokens': 2}, timeout=5)
+        assert st == 503 and 'connections' in d['error']
+        sched.gate.set()
+        t1.join(10)
+        assert out1 and out1[0][0] == 200
+        st, _, _ = http_req(base, 'GET', '/health')
+        assert st == 200
+
+
+def test_queue_timeout_503_worker_survives():
+    sched = FakeScheduler(block=True)
+    with running_batched(sched, threads=2, batch_size=1, max_wait_ms=10,
+                         queue_timeout_ms=50) as (_, _, _, base):
+        out1 = []
+        t1 = threading.Thread(target=lambda: out1.append(
+            post_json(base, {'prompt': 'first', 'max_new_tokens': 2})))
+        t1.start()
+        assert sched.started.wait(5)
+        t0 = time.perf_counter()
+        st, _, d = post_json(base, {'prompt': 'second', 'max_new_tokens': 2})
+        dt = time.perf_counter() - t0
+        assert st == 503 and 'queue wait timeout exceeded' in d['error']
+        assert 0.02 <= dt < 2.0, dt
+        assert json.loads(http_req(base, 'GET', '/health')[2])['queue'] == 0
+        sched.gate.set()
+        t1.join(10)
+        assert out1 and out1[0][0] == 200
+        assert len(sched.calls) == 1
+        # queued request was removed, not batch-processed; worker still alive
+        st, _, d = post_json(base, {'prompt': 'third', 'max_new_tokens': 2})
+        assert st == 200 and d['token_ids'] == expected_ids('third', 2)[0]
+        assert len(sched.calls) == 2
+        assert sched.calls[0]['prompts'] == [[bs.BOS_ID] + [10 + (ord(c) % 90)
+                                                           for c in 'first']]
+        assert sched.calls[1]['prompts'] == [[bs.BOS_ID] + [10 + (ord(c) % 90)
+                                                           for c in 'third']]
+
+
+def test_cancelled_request_before_collect_takes_no_slot():
+    sched = FakeScheduler()
+    app = bs.BatchedApp(FakeEngine(), FakeTokenizer(), threads=2, batch_size=1,
+                        max_wait_ms=10, schedule_fn=sched)
+    cancelled = bs._Request([1, 2, 3], 2, stream=True)
+    cancelled.cancelled = True
+    app._enqueue(cancelled)
+    app.start()
+    try:
+        result = app.submit([4, 5], 2)
+        assert result['token_ids'] == FakeScheduler.gen_for([4, 5], 2)
+        assert len(sched.calls) == 1 and sched.calls[0]['prompts'] == [[4, 5]]
+        assert cancelled.status == 503 and cancelled.event.is_set()
+    finally:
+        app.stop()
 
 
 def test_eight_concurrent_requests_form_one_batch():

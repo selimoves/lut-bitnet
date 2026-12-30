@@ -86,9 +86,9 @@ class FakeRuntime:
 
 
 @contextlib.contextmanager
-def running_server(runtime, threads=6, limit=256):
+def running_server(runtime, threads=6, limit=256, **kw):
     httpd = hs.create_server(runtime, '127.0.0.1', 0, threads=threads,
-                             max_new_tokens_limit=limit)
+                             max_new_tokens_limit=limit, **kw)
     th = threading.Thread(target=httpd.serve_forever, daemon=True)
     th.start()
     host, port = httpd.server_address[:2]
@@ -100,14 +100,17 @@ def running_server(runtime, threads=6, limit=256):
         th.join(5)
 
 
-def http_req(base, method, path, obj=None, raw=None, headers=None, timeout=30):
+def http_req(base, method, path, obj=None, raw=None, headers=None, timeout=30,
+             content_type='application/json'):
     data = None
     hdrs = dict(headers or {})
     if raw is not None:
         data = raw
     elif obj is not None:
         data = json.dumps(obj).encode('utf-8')
-        hdrs.setdefault('Content-Type', 'application/json')
+    if data is not None and content_type is not None and not any(
+            k.lower() == 'content-type' for k in hdrs):
+        hdrs['Content-Type'] = content_type
     req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -211,9 +214,10 @@ def test_error_codes_with_mock():
             assert st == 400 and 'error' in d, body
         st, _, d = post_json(base, None, raw=b'{bad json')
         assert st == 400 and 'error' in d
-        # 400: missing Content-Length
+        # 400: Content-Type present, missing Content-Length
         c = http.client.HTTPConnection(host, port, timeout=10)
         c.putrequest('POST', '/generate')
+        c.putheader('Content-Type', 'application/json')
         c.endheaders()
         r = c.getresponse()
         assert r.status == 400
@@ -250,6 +254,98 @@ def test_error_codes_with_mock():
         assert events[-1]['event'] == 'error' and 'mid boom' in events[-1]['data']['error']
         assert all(e['event'] != 'done' for e in events)
         # server still healthy afterwards
+        st, _, _ = http_req(base, 'GET', '/health')
+        assert st == 200
+
+
+def test_post_header_guards():
+    fake = FakeRuntime()
+    with running_server(fake, limit=16) as (_, host, port, base):
+        body = {'prompt': 'hi', 'max_new_tokens': 2}
+        # missing / wrong Content-Type -> 415 (body is never parsed)
+        st, hdrs, d = post_json(base, body, content_type=None)
+        assert st == 415 and 'error' in d and hdrs.get('Connection') == 'close'
+        st, _, d = post_json(base, body, content_type='text/plain')
+        assert st == 415 and 'error' in d
+        st, _, _ = post_json(base, body, content_type='application/json; charset=utf-8')
+        assert st == 200
+        # evil Origin with loopback Host -> 403
+        st, _, d = post_json(base, body, headers={'Origin': 'http://evil.example'})
+        assert st == 403 and 'error' in d
+        # evil Host + matching evil Origin -> 403 (DNS rebinding)
+        c = http.client.HTTPConnection(host, port, timeout=5)
+        raw = json.dumps(body).encode()
+        c.putrequest('POST', '/generate', skip_host=True)
+        c.putheader('Host', 'evil.example')
+        c.putheader('Origin', 'http://evil.example')
+        c.putheader('Content-Type', 'application/json')
+        c.putheader('Content-Length', str(len(raw)))
+        c.endheaders(raw)
+        r = c.getresponse()
+        assert r.status == 403
+        r.read()
+        c.close()
+        # loopback Host + Origin -> 200
+        st, _, d = post_json(base, body, headers={'Origin': 'http://127.0.0.1:%d' % port})
+        assert st == 200 and d['token_ids'] == [11, 22]
+        # mismatched Origin port -> 403
+        st, _, _ = post_json(base, body, headers={'Origin': 'http://127.0.0.1:1'})
+        assert st == 403
+        # keep-alive after 415: connection was closed, fresh connection works
+        c = http.client.HTTPConnection(host, port, timeout=5)
+        c.request('POST', '/generate', body=raw, headers={'Content-Type': 'text/plain'})
+        r = c.getresponse()
+        assert r.status == 415
+        r.read()
+        c.close()
+        st, _, _ = post_json(base, body)
+        assert st == 200
+
+
+def test_api_key_and_health_open():
+    fake = FakeRuntime()
+    with running_server(fake, limit=16, api_key='secret') as (_, host, port, base):
+        body = {'prompt': 'hi', 'max_new_tokens': 2}
+        st, _, _ = http_req(base, 'GET', '/health')
+        assert st == 200
+        st, _, d = post_json(base, body)
+        assert st == 401 and 'error' in d
+        st, _, _ = post_json(base, body, headers={'Authorization': 'Bearer nope'})
+        assert st == 401
+        st, _, _ = post_json(base, body, headers={'X-API-Key': 'nope'})
+        assert st == 401
+        st, _, d = post_json(base, body, headers={'Authorization': 'Bearer secret'})
+        assert st == 200 and d['token_ids'] == [11, 22]
+        st, _, d = post_json(base, body, headers={'X-API-Key': 'secret'})
+        assert st == 200 and d['token_ids'] == [11, 22]
+        # 401 keeps the connection closed; a new connection works
+        st, hdrs, _ = post_json(base, body, headers={'Authorization': 'Bearer nope'})
+        assert st == 401 and hdrs.get('Connection') == 'close'
+        st, _, _ = post_json(base, body, headers={'X-API-Key': 'secret'})
+        assert st == 200
+
+
+def test_max_connections_1_second_gets_503():
+    fake = FakeRuntime(slow=0.3)
+    with running_server(fake, limit=8, max_connections=1) as (_, _, _, base):
+        result = []
+
+        def slow_call():
+            result.append(post_json(base, {'prompt': 'slow', 'max_new_tokens': 1}))
+
+        t = threading.Thread(target=slow_call)
+        t.start()
+        deadline = time.time() + 5
+        while fake.active == 0 and time.time() < deadline:
+            time.sleep(0.005)
+        assert fake.active == 1
+        t0 = time.perf_counter()
+        st, _, d = post_json(base, {'prompt': 'second', 'max_new_tokens': 1}, timeout=5)
+        dt = time.perf_counter() - t0
+        assert st == 503 and 'connections' in d['error'] and dt < 1.0
+        t.join(10)
+        assert result and result[0][0] == 200
+        # semaphore released after the first connection finished
         st, _, _ = http_req(base, 'GET', '/health')
         assert st == 200
 
