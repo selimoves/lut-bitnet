@@ -134,6 +134,10 @@ def bind_svc(dll):
     L.bitnet_svc_prefill_kv_bf16.restype = None
     L.bitnet_svc_batch_decode_bf16.argtypes = sig_dec
     L.bitnet_svc_batch_decode_bf16.restype = None
+    L.bitnet_svc_batch_decode8.argtypes = sig_dec
+    L.bitnet_svc_batch_decode8.restype = None
+    L.bitnet_svc_batch_decode8_bf16.argtypes = sig_dec
+    L.bitnet_svc_batch_decode8_bf16.restype = None
     L.bitnet_svc_decode_step_pool_bf16.argtypes = [
         P, I, P, I, P, P, P, P, P, P, I, I, I, I, I, F, P, P, I, P, I, I]
     L.bitnet_svc_decode_step_pool_bf16.restype = None
@@ -280,7 +284,8 @@ class SvcEngine:
             int(nthreads), int(bool(do_lm_head)), pp)
         return self.logits[0].copy() if do_lm_head else None
 
-    def decode_batch(self, slots, positions, tokens, nthreads, do_lm_head=True, prof=None):
+    def decode_batch(self, slots, positions, tokens, nthreads, do_lm_head=True, prof=None,
+                     force8=False):
         B = len(slots)
         assert 1 <= B <= 8
         ids_np = np.ascontiguousarray(tokens, dtype=np.int32)
@@ -292,8 +297,12 @@ class SvcEngine:
             kptr[:, b] = self._slot_ptrs[s]
             vptr[:, b] = self._slot_ptrs[s] + self._half
         pp = 0 if prof is None else prof.ctypes.data
-        fn = (self.L.bitnet_svc_batch_decode_bf16 if self.kv_dtype == "bf16"
-              else self.L.bitnet_svc_batch_decode)
+        if force8:
+            fn = (self.L.bitnet_svc_batch_decode8_bf16 if self.kv_dtype == "bf16"
+                  else self.L.bitnet_svc_batch_decode8)
+        else:
+            fn = (self.L.bitnet_svc_batch_decode_bf16 if self.kv_dtype == "bf16"
+                  else self.L.bitnet_svc_batch_decode)
         fn(
             self.layers_ptr, self.nl, self.h.ctypes.data, pos_np.ctypes.data, B,
             self._cos_ptr, self._sin_ptr, kptr.ctypes.data, vptr.ctypes.data,
@@ -1060,6 +1069,42 @@ def cmd_selftest(args):
     b1.free()
     out["f_fast_b1_vs_mode1_greedy"] = {"match": m, "all_equal": all(m), "G": 8}
 
+    # (i) 4-lane (default B<=4) vs forced b8 path: bit-exact hidden/logits/greedy
+    out["i_lane4_vs_b8_bit_exact"] = {}
+    lane_lens = [12, 17, 23, 29]
+    for B in (1, 2, 3, 4):
+        pr = [list(prefix48[:8]) + [int(x) for x in stream[2000 + i * 71:
+                                                              2000 + i * 71 + lane_lens[i] - 8]]
+              for i in range(B)]
+        lg_init = [eng.prefill(i, pr[i], 0, nt, do_lm_head=True) for i in range(B)]
+        for i in range(B):
+            eng.prefill(B + i, pr[i], 0, nt, do_lm_head=True)
+        tok4 = [int(x.argmax()) for x in lg_init]
+        tok8 = list(tok4)
+        pos4 = [len(p) for p in pr]
+        pos8 = list(pos4)
+        g4, g8 = [[t] for t in tok4], [[t] for t in tok8]
+        lg_eq = h_eq = True
+        for _ in range(4):
+            lg4 = eng.decode_batch(list(range(B)), pos4, tok4, nt, do_lm_head=True)
+            h4 = eng.h[:B].copy()
+            lg8 = eng.decode_batch([B + i for i in range(B)], pos8, tok8, nt, do_lm_head=True,
+                                   force8=True)
+            h8 = eng.h[:B].copy()
+            lg_eq = lg_eq and bool(np.array_equal(lg4, lg8))
+            h_eq = h_eq and bool(np.array_equal(h4, h8))
+            tok4 = [int(x.argmax()) for x in lg4]
+            tok8 = [int(x.argmax()) for x in lg8]
+            for i in range(B):
+                g4[i].append(tok4[i]); g8[i].append(tok8[i])
+            pos4 = [x + 1 for x in pos4]
+            pos8 = [x + 1 for x in pos8]
+        out["i_lane4_vs_b8_bit_exact"][f"B{B}"] = {
+            "logits_bit_exact": lg_eq, "hidden_bit_exact": h_eq, "greedy_equal": bool(g4 == g8),
+            "steps": 4}
+    lanes_ok = all(v["logits_bit_exact"] and v["hidden_bit_exact"] and v["greedy_equal"]
+                   for v in out["i_lane4_vs_b8_bit_exact"].values())
+
     # (g) prefix cache policy unit test + bf16 pack/unpack/memory unit test
     out["g_prefix_cache_unit"] = check_cache_unit()
     out["h_bf16_unit"] = check_bf16_unit()
@@ -1075,7 +1120,8 @@ def cmd_selftest(args):
         and out["c_prefix_cache_bit_exact"]["other_prompt_hit_blocks"] == 2
         and out["d_batched_varlen_vs_single"]["logits_bit_exact_all"]
         and out["d_batched_varlen_vs_single"]["greedy_gens_equal"]
-        and out["e_continuous_chunk32_cache_vs_single"]["all_equal"])
+        and out["e_continuous_chunk32_cache_vs_single"]["all_equal"]
+        and lanes_ok)
     log("[selftest]", json.dumps({k: v for k, v in out.items() if k not in ("e_continuous_chunk32_cache_vs_single",)}, ensure_ascii=False)[:2000])
     log("[selftest] e all_equal:", out["e_continuous_chunk32_cache_vs_single"]["all_equal"],
         "f:", out["f_fast_b1_vs_mode1_greedy"]["match"], "ALL_OK:", out["all_ok"])

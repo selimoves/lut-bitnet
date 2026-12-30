@@ -4,9 +4,11 @@
 //                             [offset, offset+S), writes rotated K/V into per-layer
 //                             KV buffers and attends to KV[0 .. offset+s].
 //   bitnet_svc_batch_decode : fused batched decode (B<=8) with per-sequence positions
-//                             and per-sequence KV pointers (continuous batching).
+//                             and per-sequence KV pointers (continuous batching);
+//                             B<=4 uses the 4-lane LUT (b4_chunk_rows), B=5..8 the 8-lane LUT.
 //   *_bf16 variants         : same kernels with a bf16 (uint16, RNE) KV cache;
 //                             attention converts bf16->fp32 in registers on the fly.
+//   bitnet_svc_batch_decode8(_bf16) : A/B reference forcing the 8-lane LUT for every B.
 //   bitnet_svc_decode_step_pool_bf16 : B=1 decode-mode pool step reading bf16 KV.
 // Arithmetic per row is identical to bitnet_prefill_step / bitnet_batch_decode_step,
 // so offset=0 is bit-exact with the round-9 prefill and a prefix-cached suffix prefill
@@ -276,9 +278,10 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
     const float *cos_tab, const float *sin_tab, void *const *kc, void *const *vc,
     float *x, float *xff, float *attn_out, int hidden, int inter, int n_heads, int n_kv,
     int head_dim, float eps, const float *final_norm, const unsigned short *W, int V,
-    float *logits, int nthreads, int do_lm_head, double *prof) {
+    float *logits, int nthreads, int do_lm_head, double *prof, int force8) {
     int nt = clamp_threads(nthreads);
     float scale = 1.0f / sqrtf((float)head_dim);
+    int lanes = (B <= 4 && !force8) ? 4 : 8;
     size_t max_xv = 0;
     int max_rows = 1;
     for (int li = 0; li < n_layers; li++) {
@@ -286,7 +289,7 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
         for (int j = 0; j < 4; j++) {
             LutGroup *g = (LutGroup *)hs[j];
             lut_group_reserve(g, B);
-            size_t need = (size_t)g->ntiles * g->T * g->k * 8;
+            size_t need = (size_t)g->ntiles * g->T * g->k * lanes;
             if (need > max_xv) max_xv = need;
             int tot = 0;
             for (int m = 0; m < g->M; m++) tot += g->rows[m];
@@ -306,8 +309,8 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
         nth = omp_get_num_threads();
 #endif
         (void)nt;
-        float *Tbuf = (float *)_aligned_malloc((size_t)4 * 81 * 8 * sizeof(float) + 64, 64);
-        float *ytmp = (float *)_aligned_malloc((size_t)max_rows * 8 * sizeof(float) + 64, 64);
+        float *Tbuf = (float *)_aligned_malloc((size_t)4 * 81 * lanes * sizeof(float) + 64, 64);
+        float *ytmp = (float *)_aligned_malloc((size_t)max_rows * lanes * sizeof(float) + 64, 64);
         float *relu_tmp = (float *)_aligned_malloc((size_t)inter * sizeof(float) + 64, 64);
         float *scores = (float *)_aligned_malloc((size_t)maxL * sizeof(float) + 64, 64);
         float *probs = (float *)_aligned_malloc((size_t)maxL * sizeof(float) + 64, 64);
@@ -331,26 +334,19 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
             for (int b = 0; b < B; b++)
                 rmsnorm_f32(h + (size_t)b * hidden, ly->in_norm, x + (size_t)b * hidden, hidden, eps, 1);
             PMARKD(5);
-            // ---- 2. QKV b8 LUT
+            // ---- 2. QKV LUT (4-lane for B<=4, 8-lane otherwise)
             {
                 int blk_total = qkv->ntiles * qkv->T, k = qkv->k, K = qkv->K;
-#pragma omp for schedule(static)
-                for (int bl = 0; bl < blk_total; bl++) {
-                    int base_col = bl * k;
-                    for (int j = 0; j < k; j++) {
-                        int col = base_col + j;
-                        float *dst = xv + ((size_t)bl * k + j) * 8;
-                        if (col < K) {
-                            for (int t = 0; t < B; t++) dst[t] = x[(size_t)t * K + col];
-                            for (int t = B; t < 8; t++) dst[t] = 0.0f;
-                        } else {
-                            memset(dst, 0, 8 * sizeof(float));
-                        }
-                    }
-                }
+                int p0, p1;
+                split_range(blk_total, tid, nth, &p0, &p1);
+                pack_xv_lanes(x, K, B, k, lanes, xv, p0, p1);
+#pragma omp barrier
                 int total = qkv->rows[0] + (qkv->M > 1 ? qkv->rows[1] : 0) + (qkv->M > 2 ? qkv->rows[2] : 0);
                 split_range(total, tid, nth, &r0, &r1);
-                if (r0 < r1) b8_chunk_rows(qkv, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_qkv);
+                if (r0 < r1) {
+                    if (lanes == 4) b4_chunk_rows(qkv, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_qkv);
+                    else b8_chunk_rows(qkv, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_qkv);
+                }
 #pragma omp barrier
             }
             PMARKD(1);
@@ -403,22 +399,15 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
             // ---- 6. o LUT
             {
                 int blk_total = og->ntiles * og->T, k = og->k, K = og->K;
-#pragma omp for schedule(static)
-                for (int bl = 0; bl < blk_total; bl++) {
-                    int base_col = bl * k;
-                    for (int j = 0; j < k; j++) {
-                        int col = base_col + j;
-                        float *dst = xv + ((size_t)bl * k + j) * 8;
-                        if (col < K) {
-                            for (int t = 0; t < B; t++) dst[t] = x[(size_t)t * K + col];
-                            for (int t = B; t < 8; t++) dst[t] = 0.0f;
-                        } else {
-                            memset(dst, 0, 8 * sizeof(float));
-                        }
-                    }
-                }
+                int p0, p1;
+                split_range(blk_total, tid, nth, &p0, &p1);
+                pack_xv_lanes(x, K, B, k, lanes, xv, p0, p1);
+#pragma omp barrier
                 split_range(og->rows[0], tid, nth, &r0, &r1);
-                if (r0 < r1) b8_chunk_rows(og, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_o);
+                if (r0 < r1) {
+                    if (lanes == 4) b4_chunk_rows(og, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_o);
+                    else b8_chunk_rows(og, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_o);
+                }
 #pragma omp barrier
             }
             PMARKD(3);
@@ -433,23 +422,16 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
             // ---- 8. gate/up LUT (M=2)
             {
                 int blk_total = gu->ntiles * gu->T, k = gu->k, K = gu->K;
-#pragma omp for schedule(static)
-                for (int bl = 0; bl < blk_total; bl++) {
-                    int base_col = bl * k;
-                    for (int j = 0; j < k; j++) {
-                        int col = base_col + j;
-                        float *dst = xv + ((size_t)bl * k + j) * 8;
-                        if (col < K) {
-                            for (int t = 0; t < B; t++) dst[t] = x[(size_t)t * K + col];
-                            for (int t = B; t < 8; t++) dst[t] = 0.0f;
-                        } else {
-                            memset(dst, 0, 8 * sizeof(float));
-                        }
-                    }
-                }
+                int p0, p1;
+                split_range(blk_total, tid, nth, &p0, &p1);
+                pack_xv_lanes(x, K, B, k, lanes, xv, p0, p1);
+#pragma omp barrier
                 int total = gu->rows[0] + (gu->M > 1 ? gu->rows[1] : 0);
                 split_range(total, tid, nth, &r0, &r1);
-                if (r0 < r1) b8_chunk_rows(gu, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_gu);
+                if (r0 < r1) {
+                    if (lanes == 4) b4_chunk_rows(gu, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_gu);
+                    else b8_chunk_rows(gu, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_gu);
+                }
 #pragma omp barrier
             }
             PMARKD(4);
@@ -463,22 +445,15 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
             // ---- 10. down LUT
             {
                 int blk_total = dg->ntiles * dg->T, k = dg->k, K = dg->K;
-#pragma omp for schedule(static)
-                for (int bl = 0; bl < blk_total; bl++) {
-                    int base_col = bl * k;
-                    for (int j = 0; j < k; j++) {
-                        int col = base_col + j;
-                        float *dst = xv + ((size_t)bl * k + j) * 8;
-                        if (col < K) {
-                            for (int t = 0; t < B; t++) dst[t] = xff[(size_t)t * K + col];
-                            for (int t = B; t < 8; t++) dst[t] = 0.0f;
-                        } else {
-                            memset(dst, 0, 8 * sizeof(float));
-                        }
-                    }
-                }
+                int p0, p1;
+                split_range(blk_total, tid, nth, &p0, &p1);
+                pack_xv_lanes(xff, K, B, k, lanes, xv, p0, p1);
+#pragma omp barrier
                 split_range(dg->rows[0], tid, nth, &r0, &r1);
-                if (r0 < r1) b8_chunk_rows(dg, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_down);
+                if (r0 < r1) {
+                    if (lanes == 4) b4_chunk_rows(dg, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_down);
+                    else b8_chunk_rows(dg, xv, B, 0, r0, r1, Tbuf, ytmp, ly->sc_down);
+                }
 #pragma omp barrier
             }
             PMARKD(6);
@@ -522,7 +497,7 @@ __declspec(dllexport) void bitnet_svc_batch_decode(
     bitnet_svc_batch_decode_impl(0, layers, n_layers, h, pos, B, cos_tab, sin_tab,
                                  (void *const *)kc, (void *const *)vc, x, xff, attn_out, hidden,
                                  inter, n_heads, n_kv, head_dim, eps, final_norm, W, V, logits,
-                                 nthreads, do_lm_head, prof);
+                                 nthreads, do_lm_head, prof, 0);
 }
 
 __declspec(dllexport) void bitnet_svc_batch_decode_bf16(
@@ -534,7 +509,32 @@ __declspec(dllexport) void bitnet_svc_batch_decode_bf16(
     bitnet_svc_batch_decode_impl(1, layers, n_layers, h, pos, B, cos_tab, sin_tab,
                                  (void *const *)kc, (void *const *)vc, x, xff, attn_out, hidden,
                                  inter, n_heads, n_kv, head_dim, eps, final_norm, W, V, logits,
-                                 nthreads, do_lm_head, prof);
+                                 nthreads, do_lm_head, prof, 0);
+}
+
+// A/B reference: always the 8-lane LUT (isolates the 4-lane speedup / bit-exact check).
+__declspec(dllexport) void bitnet_svc_batch_decode8(
+    const BitnetLayer *layers, int n_layers, float *h, const int *pos, int B,
+    const float *cos_tab, const float *sin_tab, float *const *kc, float *const *vc,
+    float *x, float *xff, float *attn_out, int hidden, int inter, int n_heads, int n_kv,
+    int head_dim, float eps, const float *final_norm, const unsigned short *W, int V,
+    float *logits, int nthreads, int do_lm_head, double *prof) {
+    bitnet_svc_batch_decode_impl(0, layers, n_layers, h, pos, B, cos_tab, sin_tab,
+                                 (void *const *)kc, (void *const *)vc, x, xff, attn_out, hidden,
+                                 inter, n_heads, n_kv, head_dim, eps, final_norm, W, V, logits,
+                                 nthreads, do_lm_head, prof, 1);
+}
+
+__declspec(dllexport) void bitnet_svc_batch_decode8_bf16(
+    const BitnetLayer *layers, int n_layers, float *h, const int *pos, int B,
+    const float *cos_tab, const float *sin_tab, unsigned short *const *kc,
+    unsigned short *const *vc, float *x, float *xff, float *attn_out, int hidden, int inter,
+    int n_heads, int n_kv, int head_dim, float eps, const float *final_norm,
+    const unsigned short *W, int V, float *logits, int nthreads, int do_lm_head, double *prof) {
+    bitnet_svc_batch_decode_impl(1, layers, n_layers, h, pos, B, cos_tab, sin_tab,
+                                 (void *const *)kc, (void *const *)vc, x, xff, attn_out, hidden,
+                                 inter, n_heads, n_kv, head_dim, eps, final_norm, W, V, logits,
+                                 nthreads, do_lm_head, prof, 1);
 }
 
 // ---------------------------------------------------------------------------

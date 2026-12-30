@@ -62,6 +62,8 @@ def wiki_token_stream(tk):
         cands.append(env)
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     cands += [os.path.join(root, 'data', 'wikitext2', 'raw', 'valid.parquet'),
+              os.path.join(root, 'ai-research', 'data', 'wikitext2',
+                           'raw', 'valid.parquet'),
               os.path.join(os.path.dirname(root), 'ai-research', 'data', 'wikitext2',
                            'raw', 'valid.parquet')]
     for p in cands:
