@@ -56,6 +56,8 @@ static void attn_heads_range_bf16(const float *q, const uint16_t *kcache, const 
                 a2 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 16), bf16x8_to_f32x8(kh + d + 16), a2);
                 a3 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 24), bf16x8_to_f32x8(kh + d + 24), a3);
             }
+            for (; d + 8 <= hd; d += 8)
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), bf16x8_to_f32x8(kh + d), a0);
             float dot = hsum256_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
             for (; d < hd; d++) dot += qh[d] * bf16_to_f32_scalar(kh[d]);
             dot *= scale;
@@ -75,11 +77,13 @@ static void attn_heads_range_bf16(const float *q, const uint16_t *kcache, const 
             float p = pr[l] * inv;
             __m256 vp = _mm256_set1_ps(p);
             const uint16_t *vh = vcache + ((size_t)l * n_kv + g) * hd;
-            for (int d = 0; d < hd; d += 8) {
+            int d = 0;
+            for (; d + 8 <= hd; d += 8) {
                 __m256 acc = _mm256_loadu_ps(oh + d);
                 acc = _mm256_fmadd_ps(vp, bf16x8_to_f32x8(vh + d), acc);
                 _mm256_storeu_ps(oh + d, acc);
             }
+            for (; d < hd; d++) oh[d] += p * bf16_to_f32_scalar(vh[d]);
         }
     }
 }

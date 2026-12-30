@@ -253,10 +253,11 @@ class SvcEngine:
         self.max_slots = int(max_slots)
         self.cap = int(cap)
         self.code_bytes_mb = self.model.code_bytes() / 2 ** 20
-        self.h = np.zeros((self.max_S, r9.HIDDEN), dtype=np.float32)
-        self.x = np.zeros((self.max_S, r9.HIDDEN), dtype=np.float32)
-        self.xff = np.zeros((self.max_S, r9.INTER), dtype=np.float32)
-        self.attn_out = np.zeros((self.max_S, r9.HIDDEN), dtype=np.float32)
+        rows = max(8, self.max_S)  # *_gemv_batch8_rows always read 8 rows
+        self.h = np.zeros((rows, r9.HIDDEN), dtype=np.float32)
+        self.x = np.zeros((rows, r9.HIDDEN), dtype=np.float32)
+        self.xff = np.zeros((rows, r9.INTER), dtype=np.float32)
+        self.attn_out = np.zeros((rows, r9.HIDDEN), dtype=np.float32)
         self.logits = np.zeros((8, r9.VOCAB), dtype=np.float32)
         self._emb = self.st.embed_u16()
         self._emb_ptr = self._emb.ctypes.data
@@ -390,7 +391,10 @@ class B1FastStream:
         self.L = eng.L
         self.slot = slot
         t0 = time.perf_counter()
-        self.dec_model = r9.LutModel(eng.dll, eng.st, compiled=False, mode="decode", need_embed=False)
+        if getattr(eng, "_dec_model", None) is None:
+            eng._dec_model = r9.LutModel(eng.dll, eng.st, compiled=False, mode="decode",
+                                         need_embed=False)
+        self.dec_model = eng._dec_model
         self.load_s = time.perf_counter() - t0
         kc = {li: eng.kv[slot, li, 0] for li in range(eng.nl)}
         vc = {li: eng.kv[slot, li, 1] for li in range(eng.nl)}
@@ -432,9 +436,8 @@ class B1FastStream:
         return self.logits
 
     def free(self):
-        if self.pool_ready:
-            self.L.bitnet_pool_free()
-            self.pool_ready = False
+        # The C spin-pool belongs to the DLL and is freed by LutDLL.destroy().
+        self.pool_ready = False
 
 
 def gen_single_engine(eng, prompt, G, nthreads, slot=0, eos=EOS, decode_logits=False):

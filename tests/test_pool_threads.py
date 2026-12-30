@@ -18,6 +18,23 @@ pytestmark = [
 ]
 
 
+def test_close_second_runtime_keeps_first_pool():
+    r1 = Runtime(threads=2)
+    r2 = None
+    try:
+        ref = list(r1.generate('The capital of France is', max_new_tokens=2,
+                               threads=2, add_bos=True).token_ids)
+        r2 = Runtime(threads=2)
+        r2.close()
+        got = list(r1.generate('The capital of France is', max_new_tokens=2,
+                               threads=2, add_bos=True).token_ids)
+        assert got == ref, (ref, got)
+    finally:
+        if r2 is not None:
+            r2.close()
+        r1.close()
+
+
 def test_variable_pool_threads_greedy_deterministic():
     rt = Runtime(threads=12)
     try:

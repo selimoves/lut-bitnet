@@ -361,6 +361,10 @@ class Runtime:
         self.closed = False
 
     # ---- model plumbing ---------------------------------------------------
+    def _check_open(self):
+        if self.closed:
+            raise RuntimeError('Runtime is closed')
+
     def _get_model(self, mode, compiled):
         key = (mode, bool(compiled))
         if key not in self._models:
@@ -410,6 +414,7 @@ class Runtime:
 
     def encode(self, prompt, add_bos=None):
         """str -> token ids (add_bos default = self.add_bos); sequence of ints -> list."""
+        self._check_open()
         if isinstance(prompt, str):
             bos = self.add_bos if add_bos is None else bool(add_bos)
             ids = self.tokenizer.encode(prompt, add_special_tokens=bos)
@@ -425,6 +430,7 @@ class Runtime:
     # ---- generation -------------------------------------------------------
     def _generate_events(self, prompt, max_new_tokens, threads, compiled, stop_on_eos, add_bos):
         """Generator: yields (index, token_id, text_piece); returns GenerationResult."""
+        self._check_open()
         if max_new_tokens < 1:
             raise ValueError('max_new_tokens must be >= 1')
         ids = self.encode(prompt, add_bos=add_bos)
@@ -441,6 +447,7 @@ class Runtime:
         t_dec0 = time.perf_counter()
         tok_in = ids[-1]
         for i in range(max_new_tokens):
+            self._check_open()
             logits = eng.step_fused(tok_in, P - 1 + i, threads=threads, do_lm_head=True)
             tok = int(np.argmax(logits))
             gen.append(tok)
@@ -472,6 +479,7 @@ class Runtime:
         With stream=True and on_token=callable, the callback receives (index, token_id, piece)
         and the GenerationResult is returned directly.
         """
+        self._check_open()
         threads = self.default_threads if threads is None else int(threads)
         compiled = self.compiled if compiled is None else bool(compiled)
         if threads < 1 or threads > 16:
@@ -493,6 +501,7 @@ class Runtime:
     # ---- prefill ----------------------------------------------------------
     def prefill(self, prompt, *, threads=None, compiled=None, do_lm_head=True, add_bos=None):
         """Whole-prompt forward. Returns PrefillResult(hidden [S,H], logits [V] of last token)."""
+        self._check_open()
         threads = self.default_threads if threads is None else int(threads)
         compiled = self.compiled if compiled is None else bool(compiled)
         ids = self.encode(prompt, add_bos=add_bos)
@@ -512,6 +521,7 @@ class Runtime:
         All prompts must have the same token length (the batch kernel has a single shared
         position, no per-sequence attention mask). Returns BatchResult.
         """
+        self._check_open()
         if not (1 <= len(prompts) <= 8):
             raise ValueError('batch_generate supports 1..8 prompts')
         if max_new_tokens < 1:
@@ -564,6 +574,7 @@ class Runtime:
         self._decode_engines.clear()
         self._prefill_engines.clear()
         self._batch_engines.clear()
+        self._models.clear()
         self.dll.destroy()
         self.closed = True
 

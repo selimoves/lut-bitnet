@@ -20,7 +20,13 @@ BitNet-токенизация). Модель/кэши: `LUT_BITNET_MODEL_DIR=D:\
   (`generate`/`prefill`/`batch_generate` дают `ValueError` при превышении).
 - Таблицы RoPE (`rope_tables(max_len/max_S)`) строятся под фактическую ёмкость; для decode/батча
   указатель сдвигается на `pos * HEAD_DIM * 4`.
-- `attn_heads_range` корректно работает с `L > 128` (см. численные сверки ниже).
+- `attn_heads_range` корректно работает с `L > 128` (см. численные сверки ниже), а также с
+  `head_dim % 8 != 0`: векторные циклы (dot и накопление values) ограничены `d + 8 <= hd`,
+  остаток считается скалярным хвостом (без записи за пределы `head_dim`).
+- `Runtime.close()` очищает движки/модели и освобождает C-хэндлы; после close любой вызов
+  (`encode`/`generate`/`prefill`/`batch_generate`, включая stream-генератор) бросает
+  `RuntimeError("Runtime is closed")`. C spin-пул общий на путь DLL и освобождается только
+  при закрытии последнего активного `LutDLL` для этого пути.
 
 Найденные мелкие шероховатости (исправлены): `Runtime.__init__` не валидировал `max_len`
 (теперь `1..MAX_POS`, ValueError до загрузки модели), в docstring `Runtime` было указано

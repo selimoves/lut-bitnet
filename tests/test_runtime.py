@@ -72,6 +72,26 @@ def test_cli_generate_json():
     assert d['ms_per_token'] > 0
 
 
+def test_closed_runtime_guards():
+    rt = Runtime(threads=2)
+    g = rt.generate('Hi', max_new_tokens=1, stream=True)
+    rt.close()
+    rt.close()  # idempotent
+    assert rt.closed
+    with pytest.raises(RuntimeError, match='Runtime is closed'):
+        next(g)
+    with pytest.raises(RuntimeError, match='Runtime is closed'):
+        rt.generate('Hi', max_new_tokens=1)
+    with pytest.raises(RuntimeError, match='Runtime is closed'):
+        rt.generate('Hi', max_new_tokens=1, stream=True)
+    with pytest.raises(RuntimeError, match='Runtime is closed'):
+        rt.prefill('Hi')
+    with pytest.raises(RuntimeError, match='Runtime is closed'):
+        rt.batch_generate(['Hi'], max_new_tokens=1)
+    with pytest.raises(RuntimeError, match='Runtime is closed'):
+        rt.encode('Hi')
+
+
 def test_helpful_errors(tmp_path):
     with pytest.raises(FileNotFoundError, match='model directory not found'):
         Runtime(model_dir=str(tmp_path / 'nope'))

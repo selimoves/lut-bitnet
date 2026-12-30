@@ -8,6 +8,8 @@ import numpy as np
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _LIB_NAME = 'bitnet_lut.dll' if sys.platform == 'win32' else 'bitnet_lut.so'
 DEFAULT_DLL = os.path.join(_HERE, '..', 'build', _LIB_NAME)
+# Active LutDLL instances per normalized library path; the C spin-pool is per library.
+_ACTIVE_BY_PATH = {}
 
 
 def find_dll(path=None):
@@ -84,12 +86,23 @@ class LutDLL:
         L.bitnet_prefill_step_int8.argtypes = [P, I, P, I, P, P, P, P, P, I, I, I, I, I, F, P, P, P, I, P, I, I, P]
         L.bitnet_batch_decode_step_pool_int8.argtypes = [P, I, P, I, I, I, P, P, P, P, P, I, I, I, I, I, F, P, P, P, I, P, I, I, P]
         self.handles = []
+        self._key = os.path.normcase(os.path.realpath(os.path.abspath(self.path)))
+        self._destroyed = False
+        _ACTIVE_BY_PATH[self._key] = _ACTIVE_BY_PATH.get(self._key, 0) + 1
 
     def destroy(self):
+        if self._destroyed:
+            return
+        self._destroyed = True
         for h in self.handles:
             self.lib.lut_group_free(h)
         self.handles = []
-        self.lib.bitnet_pool_free()
+        left = _ACTIVE_BY_PATH.get(self._key, 0) - 1
+        if left <= 0:
+            _ACTIVE_BY_PATH.pop(self._key, None)
+            self.lib.bitnet_pool_free()
+        else:
+            _ACTIVE_BY_PATH[self._key] = left
 
     # ---- groups -----------------------------------------------------------
     def create_group(self, ws, K, mode):

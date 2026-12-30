@@ -118,7 +118,14 @@ def main():
            "bench": {}}
     out["all_bit_exact"] = all(v["logits_bit_exact"] and v["hidden_bit_exact"]
                                and v["greedy_equal"] for v in out["bit_exact"].values())
-    print("[lanes] bit_exact", json.dumps(out["bit_exact"]), "all:", out["all_bit_exact"])
+    b1a = sv.B1FastStream(eng)
+    b1b = sv.B1FastStream(eng)
+    out["dec_model_reused"] = bool(b1a.dec_model is b1b.dec_model
+                                   and getattr(eng, "_dec_model", None) is b1a.dec_model)
+    b1a.free()
+    b1b.free()
+    print("[lanes] bit_exact", json.dumps(out["bit_exact"]), "all:", out["all_bit_exact"],
+          "dec_model_reused:", out["dec_model_reused"])
     if not args.skip_bench:
         prompt = [int(x) for x in stream[100:164]]
         for nt in (int(x) for x in args.threads.split(",")):
@@ -135,7 +142,7 @@ def main():
                           f"({r['default_tok_s']:.2f} tok/s) force8/default={r['ratio']:.3f}")
     if args.json:
         sv.write_json(args.json, out)
-    sys.exit(0 if out["all_bit_exact"] else 1)
+    sys.exit(0 if (out["all_bit_exact"] and out["dec_model_reused"]) else 1)
 
 
 if __name__ == "__main__":
