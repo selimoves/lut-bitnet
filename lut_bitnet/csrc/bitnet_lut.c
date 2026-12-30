@@ -2034,10 +2034,8 @@ static DWORD WINAPI bn_worker(LPVOID p) {
         }
         seen = g;
         if (pl->stop) return 0;
-        if (tid < pl->active) {
-            pl->fn(pl->arg, tid, pl->active);
-            InterlockedIncrement(&pl->done);
-        }
+        if (tid < pl->active) pl->fn(pl->arg, tid, pl->active);
+        InterlockedIncrement(&pl->done);
     }
 }
 #else
@@ -2058,10 +2056,8 @@ static void *bn_worker_posix(void *p) {
         }
         seen = g;
         if (atomic_load_explicit(&pl->stop, memory_order_acquire)) return NULL;
-        if (tid < pl->active) {
-            pl->fn(pl->arg, tid, pl->active);
-            atomic_fetch_add_explicit(&pl->done, 1, memory_order_acq_rel);
-        }
+        if (tid < pl->active) pl->fn(pl->arg, tid, pl->active);
+        atomic_fetch_add_explicit(&pl->done, 1, memory_order_acq_rel);
     }
 }
 #endif
@@ -2145,7 +2141,7 @@ static void bn_pool_run(BnTaskFn fn, void *arg, int nt) {
     InterlockedIncrement(&pl->gen);
     fn(arg, 0, nt);
     int spins = 0;
-    while (InterlockedCompareExchange(&pl->done, 0, 0) < nt - 1) {
+    while (InterlockedCompareExchange(&pl->done, 0, 0) < pl->max_th - 1) {
         if (++spins < 20000) _mm_pause(); else SwitchToThread();
     }
 #else
@@ -2154,7 +2150,7 @@ static void bn_pool_run(BnTaskFn fn, void *arg, int nt) {
     atomic_fetch_add_explicit(&pl->gen, 1, memory_order_release);
     fn(arg, 0, nt);
     int spins = 0;
-    while (atomic_load_explicit(&pl->done, memory_order_acquire) < nt - 1) {
+    while (atomic_load_explicit(&pl->done, memory_order_acquire) < pl->max_th - 1) {
         if (++spins < 20000) _mm_pause(); else sched_yield();
     }
 #endif

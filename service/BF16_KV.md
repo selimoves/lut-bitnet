@@ -63,6 +63,10 @@ python service/test_bf16.py --what all --threads 6   # + точность/пам
 - selftest (`--kv-dtype bf16`): chunked (2×64 vs 128), prefix cache P=16/32/48,
   B=8 varlen vs single, continuous chunk32+prefix vs single — все бит-в-бит
   (одинаковый bf16 KV даёт одинаковый выход); B1FastStream greedy-совпадение 3/3.
+- `all_ok` включает `f_fast_b1_vs_mode1_greedy["all_equal"]`, все булевы значения
+  `g_prefix_cache_unit` и `h_bf16_unit` (включая `kv_and_prefix_memory_exactly_2x`);
+  `selftest` возвращает exit code 0 при `ALL_OK: True` и 1 иначе. Упоминания `assert`
+  в `check_cache_unit`/`check_bf16_unit` заменены явными проверками (работают под `python -O`).
 - selftest (`--kv-dtype fp32`): все прежние проверки бит-в-бит, `ALL_OK: True`.
 
 ## Результаты (30.12.2026, 6 потоков)

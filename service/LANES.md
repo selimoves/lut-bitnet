@@ -24,8 +24,10 @@
 
 `python service/test_lanes.py --threads 6 --skip-bench` (fp32 и bf16): для B=1..4
 logits/hidden бит-в-бит совпадают с forced-b8, greedy совпадает, 5 шагов.
-`service.py selftest --threads 6` (fp32) и `--kv-dtype bf16`: `ALL_OK: True`, включая
-новый `i_lane4_vs_b8_bit_exact` и прежние проверки chunked/prefix/continuous/B1.
+`service.py selftest --threads 6` (fp32) и `--kv-dtype bf16`: `ALL_OK: True` (exit code 0),
+включая `i_lane4_vs_b8_bit_exact`, `f_fast_b1_vs_mode1_greedy`, `g_prefix_cache_unit`,
+`h_bf16_unit` и прежние проверки chunked/prefix/continuous. В CI с весами selftest не
+запускается (модель не скачивается); он проверяется локально/Docker с весами.
 
 ## Скорость decode-шага: b8 (`force8`) vs 4-lane
 

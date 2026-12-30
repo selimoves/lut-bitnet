@@ -36,7 +36,7 @@ Docker: `docker build -t lut-bitnet .` (модель монтируется, с�
 
 ## Требования
 
-- **ОС:** Windows 10/11 (MSYS2 UCRT64 GCC, `.dll`) и Linux x86-64 (GCC + OpenMP, `.so`), включая сервисный слой `service/` (`.so`); проверено в Windows и в Ubuntu 24.04 (Docker/CI; `service selftest` fp32 и bf16 — `ALL_OK`).
+- **ОС:** Windows 10/11 (MSYS2 UCRT64 GCC, `.dll`) и Linux x86-64 (GCC + OpenMP, `.so`), включая сервисный слой `service/` (`.so`); проверено в Windows и в Ubuntu 24.04 (Docker; `service selftest` fp32 и bf16 с весами — `ALL_OK`, exit code 0). В CI веса модели (~1.2 ГБ) не скачиваются, поэтому там проверяются только безвесовые тесты и сборка `.so`, без запуска `service selftest`.
 - **Компилятор:** GCC (MSYS2 UCRT64 15.2 или системный gcc) или `CC=...`; x86-64 с AVX2/FMA.
 - **Python:** 3.10+, `numpy`; `tokenizers<1` (для текстовых промптов; на `tokenizers>=1.0` API `Tokenizer.encode` изменился — рантайм выдаст понятную ошибку), `pyarrow` (опционально, WikiText-2 для бенчмарка), `torch` (только для медленного эталонного теста).
 - **Железо:** 16 ГБ RAM; 6–12 потоков; GPU не требуется.

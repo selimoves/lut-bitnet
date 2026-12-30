@@ -333,9 +333,10 @@ class Runtime:
       - batch_generate(prompts, max_new_tokens=16, ...)  greedy B<=8 batched decode (equal prompt lengths)
     max_len preallocates the decode/batch KV cache (0.1465 MiB/token/lane; grows on demand).
     Prefill capacity is independent of max_len and grows to S (<= MAX_POS).
-    Code caches are loaded from <model_dir>/lut_codes and built on first use if missing.
+    Code caches are loaded from <cache_root>/lut_codes and built on first use if missing,
+    where <cache_root> is LUT_BITNET_CACHE_DIR or <model_dir>.
     lm_head_dtype: 'bf16' (default, exact) or experimental 'int8' weight-only lm_head
-    (also via env LUT_BITNET_LM_HEAD; quantized cache <model_dir>/lm_head_int8.bin).
+    (also via env LUT_BITNET_LM_HEAD; quantized cache <cache_root>/lm_head_int8.bin).
     """
 
     def __init__(self, model_dir=None, compiled=False, threads=6, dll_path=None, max_len=128,

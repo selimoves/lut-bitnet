@@ -75,8 +75,9 @@ def test_cli_generate_json():
 def test_helpful_errors(tmp_path):
     with pytest.raises(FileNotFoundError, match='model directory not found'):
         Runtime(model_dir=str(tmp_path / 'nope'))
-    with pytest.raises(FileNotFoundError, match='build-cache'):
+    with pytest.raises(FileNotFoundError, match='build-cache') as ei:
         Runtime(model_dir=str(tmp_path))
+    assert 'LUT_BITNET_CACHE_DIR' in str(ei.value)
     rt = Runtime(threads=6)
     try:
         with pytest.raises(ValueError, match='equal prompt token lengths'):

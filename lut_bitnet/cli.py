@@ -104,13 +104,13 @@ def cmd_build_cache(args):
 
 def cmd_info(args):
     from ._dll import find_dll
-    from ._model import default_model_dir, mem_info
+    from ._model import default_model_dir, mem_info, cache_dir_for
     d = args.model_dir or default_model_dir()
     info = {'lut_bitnet_version': __version__, 'dll': find_dll(), 'model_dir': os.path.abspath(d),
             'model_dir_exists': os.path.isdir(d), 'mem': mem_info()}
     for mode in ('decode', 'prefill'):
         for kind in ('full', 'comp'):
-            cdir = os.path.join(d, 'lut_codes', f'{mode}_{kind}')
+            cdir = cache_dir_for(d, mode, kind == 'comp')
             n = len([f for f in os.listdir(cdir) if f.endswith('.bin')]) if os.path.isdir(cdir) else 0
             nbytes = sum(os.path.getsize(os.path.join(cdir, f)) for f in os.listdir(cdir)) if n else 0
             info[f'cache_{mode}_{kind}'] = {'files': n, 'mib': round(nbytes / 2 ** 20, 1)}

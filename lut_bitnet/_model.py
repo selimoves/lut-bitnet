@@ -31,7 +31,7 @@ SHORT = {'self_attn.q_proj': 'q', 'self_attn.k_proj': 'k', 'self_attn.v_proj': '
 NORM_NAMES = ['input_layernorm', 'post_attention_layernorm',
               'self_attn.attn_sub_norm', 'mlp.ffn_sub_norm']
 SECTIONS = ['embed', 'qkv_lut', 'attn', 'o_lut', 'gate_up_lut', 'norms_relu2', 'down_lut', 'lm_head']
-REQUIRED_FILES = ['tokenizer.json', os.path.join('lut_codes', 'decode_full', 'L00_qkv.bin')]
+REQUIRED_FILES = ['tokenizer.json', 'model.safetensors']
 
 
 def default_model_dir():
@@ -47,16 +47,16 @@ def resolve_model_dir(model_dir=None):
     if not os.path.isdir(d):
         raise FileNotFoundError(
             f'model directory not found: {d}\n'
-            f'Set LUT_BITNET_MODEL_DIR (or pass model_dir=...) to a directory with model.safetensors, '
-            f'tokenizer.json and lut_codes/.')
-    missing = [f for f in ('tokenizer.json', 'lut_codes') if not os.path.exists(os.path.join(d, f))]
+            f'Set LUT_BITNET_MODEL_DIR (or pass model_dir=...) to a directory with '
+            f'model.safetensors and tokenizer.json; set LUT_BITNET_CACHE_DIR to a writable '
+            f'directory for caches (lut_codes, lm_head_int8.bin) when the model directory is read-only.')
+    missing = [f for f in REQUIRED_FILES if not os.path.exists(os.path.join(d, f))]
     if missing:
         raise FileNotFoundError(
             f'{d} is missing {missing}. Run `python -m lut_bitnet build-cache --model-dir {d}` '
-            f'after placing model.safetensors and tokenizer.json there.')
-    if not os.path.exists(os.path.join(d, 'model.safetensors')):
-        raise FileNotFoundError(
-            f'{d} is missing model.safetensors; place model.safetensors and tokenizer.json there.')
+            f'after placing model.safetensors and tokenizer.json there; set LUT_BITNET_CACHE_DIR '
+            f'to a writable directory for caches (lut_codes, lm_head_int8.bin) if the model '
+            f'directory is read-only.')
     return d
 
 
@@ -181,8 +181,17 @@ def zero_rows_u8(u8):
     return z.reshape(4 * R4)
 
 
+def cache_root(model_dir):
+    """Root for writable caches: LUT_BITNET_CACHE_DIR if set and non-empty, else model_dir."""
+    env = os.environ.get('LUT_BITNET_CACHE_DIR')
+    if env:
+        return os.path.abspath(env)
+    return os.path.abspath(model_dir)
+
+
 def cache_dir_for(model_dir, mode, compiled):
-    return os.path.join(model_dir, 'lut_codes', f"{mode}_{'comp' if compiled else 'full'}")
+    return os.path.join(cache_root(model_dir), 'lut_codes',
+                        f"{mode}_{'comp' if compiled else 'full'}")
 
 
 def load_layer_codes(dll, st, li, compiled, mode, cache_dir=None):
@@ -327,7 +336,7 @@ def resolve_lm_head_dtype(dtype=None):
 
 
 def lm_head_int8_path(model_dir):
-    return os.path.join(model_dir, LM_HEAD_INT8_FILE)
+    return os.path.join(cache_root(model_dir), LM_HEAD_INT8_FILE)
 
 
 def _src_stat(st):
@@ -354,6 +363,9 @@ def _read_lm_head_int8(path, V, K, st):
 
 def _build_lm_head_int8(path, st, V, K, verbose=False):
     """Per-row symmetric int8 quantization of the tied bf16 embedding/lm_head."""
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
     tmp = f'{path}.{os.getpid()}.tmp'
     emb = st.embed_u16()
     scales = np.empty(V, dtype=np.float32)
@@ -378,7 +390,7 @@ def _build_lm_head_int8(path, st, V, K, verbose=False):
 
 
 def load_lm_head_int8(st, model_dir=None, verbose=False):
-    """Load (or build + cache in <model_dir>/lm_head_int8.bin) int8 lm_head weights."""
+    """Load (or build + cache in <cache_root>/lm_head_int8.bin, env LUT_BITNET_CACHE_DIR) int8 lm_head weights."""
     model_dir = model_dir or os.path.dirname(st.path)
     path = lm_head_int8_path(model_dir)
     shape = st.meta['model.embed_tokens.weight']['shape']

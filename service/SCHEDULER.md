@@ -24,8 +24,10 @@
   `--verify`). `bench --policy P` запускает ту же матрицу с добавленным baseline `static`;
   старый `bench` без `--policy` не изменён.
 - `selftest`: добавлена проверка `e2_refill_full_chunk_cache_vs_single` (refill, полный
-  промпт, кэш) — greedy бит-в-бит с одиночным B=1, входит в `all_ok`.
-- `PrefixKVCache` и `SvcEngine` не менялись; бит-точность сохранена.
+  промпт, кэш) — greedy бит-в-бит с одиночным B=1, входит в `all_ok`. `all_ok` также
+  включает `f_fast_b1_vs_mode1_greedy`, `g_prefix_cache_unit` и `h_bf16_unit`;
+  `selftest` возвращает exit code 0 при `ALL_OK: True` и 1 иначе.
+- `PrefixKVCache` и `SvcEngine` не меняли арифметику; бит-точность сохранена (позже добавлены только валидации и `template_payloads`).
 
 ## Варианты и почему они проигрывают/выигрывают
 

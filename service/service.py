@@ -226,7 +226,14 @@ class SvcEngine:
     """
 
     def __init__(self, max_S=192, max_slots=8, cap=224, kv_dtype="fp32"):
-        assert kv_dtype in KV_DTYPES, kv_dtype
+        if kv_dtype not in KV_DTYPES:
+            raise ValueError(f"kv_dtype must be one of {KV_DTYPES}, got {kv_dtype!r}")
+        if not (1 <= int(max_S) <= r9.MAX_POS):
+            raise ValueError(f"max_S must be in 1..{r9.MAX_POS}, got {max_S!r}")
+        if not (1 <= int(max_slots) <= 8):
+            raise ValueError(f"max_slots must be in 1..8, got {max_slots!r}")
+        if int(cap) < 1:
+            raise ValueError(f"cap must be >= 1, got {cap!r}")
         self.kv_dtype = kv_dtype
         self.kv_bytes_per_token = kv_bytes_per_token(kv_dtype)
         self.kv_bytes_per_block = kv_bytes_per_block(kv_dtype)
@@ -283,8 +290,18 @@ class SvcEngine:
             self._slot_kc[s], self._slot_vc[s] = kc, vc
 
     def prefill(self, slot, ids, offset, nthreads, do_lm_head=True, prof=None):
+        if not (0 <= int(slot) < self.max_slots):
+            raise ValueError(f"slot must be in 0..{self.max_slots - 1}, got {slot!r}")
+        if int(offset) < 0:
+            raise ValueError(f"offset must be >= 0, got {offset!r}")
         S = len(ids)
-        assert 1 <= S <= self.max_S and offset + S <= self.cap, (S, offset, self.max_S, self.cap)
+        if not (1 <= S <= self.max_S):
+            raise ValueError(f"prefill length must be in 1..{self.max_S}, got {S}")
+        if int(offset) + S > self.cap:
+            raise ValueError(f"offset + len(ids) must be <= cap ({self.cap}), got {int(offset) + S}")
+        for t in ids:
+            if not (0 <= int(t) < r9.VOCAB):
+                raise ValueError(f"token id must be in 0..{r9.VOCAB - 1}, got {t!r}")
         ids_np = np.ascontiguousarray(ids, dtype=np.int32)
         self.L.bf16_rows_f32(self._emb_ptr, ids_np.ctypes.data, S, r9.HIDDEN, self.h.ctypes.data)
         pp = 0 if prof is None else prof.ctypes.data
@@ -302,7 +319,20 @@ class SvcEngine:
     def decode_batch(self, slots, positions, tokens, nthreads, do_lm_head=True, prof=None,
                      force8=False):
         B = len(slots)
-        assert 1 <= B <= 8
+        if len(positions) != B or len(tokens) != B:
+            raise ValueError(
+                f"slots/positions/tokens length mismatch: {B}/{len(positions)}/{len(tokens)}")
+        if not (1 <= B <= 8):
+            raise ValueError(f"batch size must be in 1..8, got {B}")
+        for s in slots:
+            if not (0 <= int(s) < self.max_slots):
+                raise ValueError(f"slot must be in 0..{self.max_slots - 1}, got {s!r}")
+        for p in positions:
+            if not (0 <= int(p) < self.cap):
+                raise ValueError(f"position must be in 0..{self.cap - 1}, got {p!r}")
+        for t in tokens:
+            if not (0 <= int(t) < r9.VOCAB):
+                raise ValueError(f"token id must be in 0..{r9.VOCAB - 1}, got {t!r}")
         ids_np = np.ascontiguousarray(tokens, dtype=np.int32)
         self.L.bf16_rows_f32(self._emb_ptr, ids_np.ctypes.data, B, r9.HIDDEN, self.h.ctypes.data)
         pos_np = np.ascontiguousarray(positions, dtype=np.int32)
@@ -328,9 +358,20 @@ class SvcEngine:
         return self.logits[:B].copy() if do_lm_head else None
 
     def copy_blocks_in(self, slot, payloads):
+        if not (0 <= int(slot) < self.max_slots):
+            raise ValueError(f"slot must be in 0..{self.max_slots - 1}, got {slot!r}")
+        if len(payloads) * BLOCK > self.cap:
+            raise ValueError(f"payload blocks ({len(payloads)} * {BLOCK}) exceed cap {self.cap}")
         for b, pl in enumerate(payloads):
-            assert pl.dtype == self.kv.dtype and pl.shape == (self.nl, 2, BLOCK, KV_ROW), \
-                (pl.dtype, pl.shape, self.kv_dtype)
+            if pl is None:
+                raise ValueError(f"copy_blocks_in: payload[{b}] is None")
+            if not isinstance(pl, np.ndarray) or pl.dtype != self.kv.dtype or \
+                    pl.shape != (self.nl, 2, BLOCK, KV_ROW):
+                got_dtype = getattr(pl, "dtype", type(pl).__name__)
+                got_shape = getattr(pl, "shape", None)
+                raise ValueError(
+                    f"copy_blocks_in: payload[{b}] must have dtype={self.kv.dtype} and "
+                    f"shape={(self.nl, 2, BLOCK, KV_ROW)}, got {got_dtype} {got_shape}")
             self.kv[slot, :, :, b * BLOCK:(b + 1) * BLOCK, :] = pl
 
     def extract_block(self, slot, b):
@@ -367,7 +408,8 @@ class B1FastStream:
     def ensure_pool(self, nthreads):
         if not self.pool_ready:
             rc = self.L.bitnet_pool_init(int(nthreads))
-            assert rc == 0, rc
+            if rc != 0:
+                raise RuntimeError(f"bitnet_pool_init failed: {rc}")
             self.pool_ready = True
 
     def prefill(self, ids, nthreads):
@@ -442,7 +484,8 @@ class PrefixKVCache:
     """
 
     def __init__(self, block_size=BLOCK, bytes_per_block=KV_BYTES_PER_BLOCK, capacity_blocks=None,
-                 ttl_s=None, n_tenants=1, per_tenant_blocks=None, max_sessions=None, template=None):
+                 ttl_s=None, n_tenants=1, per_tenant_blocks=None, max_sessions=None, template=None,
+                 template_payloads=None):
         self.bs = int(block_size)
         self.bpb = int(bytes_per_block)
         self.ttl_s = ttl_s
@@ -453,6 +496,7 @@ class PrefixKVCache:
         self.capacity_blocks = capacity_blocks if not self.tenant_mode else None
         self.max_sessions = max_sessions
         self.template = dict(template or {})
+        self.template_payloads = dict(template_payloads or {})
         self.blocks = [OrderedDict() for _ in range(self.n_tenants)]
         self.sessions = [OrderedDict() for _ in range(self.n_tenants)]
         self.session_keys = [dict() for _ in range(self.n_tenants)]
@@ -555,7 +599,7 @@ class PrefixKVCache:
         for key, toks in chain:
             if key in self.template and self.template[key] == toks:
                 hb += 1
-                payloads.append(None)
+                payloads.append(self.template_payloads.get(key))
                 continue
             e = pool.get(key)
             if e is None or e["toks"] != toks:
@@ -630,35 +674,48 @@ def check_cache_unit():
     bpb = KV_BYTES_PER_BLOCK
     ids = list(range(1, 65))  # 4 full blocks
     pc = PrefixKVCache(ttl_s=5.0)
-    assert pc.lookup(ids, now=0.0)[0] == 0
+    if pc.lookup(ids, now=0.0)[0] != 0:
+        raise AssertionError("empty cache lookup must miss")
     pc.add(ids, now=0.0)
-    assert pc.lookup(ids, now=4.9)[0] == 4
-    assert pc.lookup(ids, now=9.9)[0] == 4  # touched at 4.9
-    assert pc.lookup(ids, now=15.0)[0] == 0 and pc.expired == 4
+    if pc.lookup(ids, now=4.9)[0] != 4:
+        raise AssertionError("ttl cache lookup before expiry must hit 4 blocks")
+    if pc.lookup(ids, now=9.9)[0] != 4:  # touched at 4.9
+        raise AssertionError("ttl cache touch must refresh expiry")
+    if not (pc.lookup(ids, now=15.0)[0] == 0 and pc.expired == 4):
+        raise AssertionError("ttl cache blocks must expire")
     # LRU capacity + explicit byte cap
     pc = PrefixKVCache(capacity_blocks=3)
     a = list(range(100, 116))
     b2, b3, b4 = list(range(200, 216)), list(range(300, 316)), list(range(400, 416))
     pc.add(a + b2, now=0.0)
     pc.add(a + b3, now=0.0)
-    assert pc.lookup(a + b2, now=0.0)[0] == 2
+    if pc.lookup(a + b2, now=0.0)[0] != 2:
+        raise AssertionError("shared prefix a+b2 must hit 2 blocks")
     pc.add(b4, now=0.0)  # 4th block -> evicts LRU (b3, touched least recently)
-    assert len(pc.blocks[0]) == 3 and pc.evicted == 1 and pc.stats()["bytes_end"] == 3 * bpb
-    assert pc.lookup(a + b2, now=0.0)[0] == 2 and pc.lookup(a + b3, now=0.0)[0] == 1
+    if not (len(pc.blocks[0]) == 3 and pc.evicted == 1 and pc.stats()["bytes_end"] == 3 * bpb):
+        raise AssertionError("LRU capacity/byte accounting mismatch")
+    if not (pc.lookup(a + b2, now=0.0)[0] == 2 and pc.lookup(a + b3, now=0.0)[0] == 1):
+        raise AssertionError("LRU eviction must keep b2 and evict b3 block")
     # tenants: isolation, quota, sessions, pinned template
     tpl = dict(PrefixKVCache().chain([7] * 16))
     ids_a = [7] * 16 + [1] * 16 + [2] * 16
     ids_b = [8] * 16 + [1] * 16
     pc = PrefixKVCache(template=tpl, n_tenants=2, per_tenant_blocks=1, max_sessions=1)
     pc.add(ids_a, tenant=0, now=0.0, sid=0)
-    assert pc.lookup(ids_b, tenant=1, now=0.0, sid=0)[0] == 0
-    assert pc.lookup(ids_a, tenant=0, now=0.0, sid=0)[0] == 1  # template + quota 1
-    assert len(pc.blocks[0]) <= 1
+    if pc.lookup(ids_b, tenant=1, now=0.0, sid=0)[0] != 0:
+        raise AssertionError("tenant isolation broken")
+    if pc.lookup(ids_a, tenant=0, now=0.0, sid=0)[0] != 1:  # template + quota 1
+        raise AssertionError("template hit + tenant quota 1 expected")
+    if len(pc.blocks[0]) > 1:
+        raise AssertionError("tenant block quota exceeded")
     pc.add(ids_a, tenant=0, now=0.0, sid=1)
-    assert list(pc.sessions[0].keys()) == [1] and len(pc.blocks[0]) <= 1
-    assert pc.lookup(ids_a, tenant=1, now=0.0, sid=0)[0] == 1  # template shared, pinned
+    if not (list(pc.sessions[0].keys()) == [1] and len(pc.blocks[0]) <= 1):
+        raise AssertionError("session quota/eviction mismatch")
+    if pc.lookup(ids_a, tenant=1, now=0.0, sid=0)[0] != 1:  # template shared, pinned
+        raise AssertionError("template must be shared and pinned across tenants")
     st = pc.stats()
-    assert st["template_blocks"] == 1 and st["bytes_end"] >= bpb
+    if not (st["template_blocks"] == 1 and st["bytes_end"] >= bpb):
+        raise AssertionError("template stats mismatch")
     return {"ttl_wall_expire": True, "lru_capacity": True, "byte_cap": True,
             "tenant_isolation": True, "tenant_block_quota": True, "session_quota": True,
             "template_shared_pinned": True}
@@ -673,18 +730,25 @@ def check_bf16_unit():
     got = bf16_pack_np(vals)
     exp = np.array([0x0000, 0x3F80, 0xBF80, 0x3FC0, 0x4049, 0x0DA2, 0x714A,
                     0x3F80, 0x3F82, 0x3F82, 0xBF80, 0x0000], dtype=np.uint16)
-    assert np.array_equal(got, exp), (got, exp)
+    if not np.array_equal(got, exp):
+        raise AssertionError(f"bf16 pack mismatch: got {got}, expected {exp}")
     # round-trip: unpack then repack is identity; unpack is exact shift
     rnd = np.random.default_rng(0).standard_normal(4096).astype(np.float32)
     u = bf16_pack_np(rnd)
-    assert np.array_equal(bf16_pack_np(bf16_unpack_np(u)), u)
-    assert np.array_equal(bf16_unpack_np(u).view(np.uint32) & 0xFFFF, np.zeros(4096, np.uint32))
+    if not np.array_equal(bf16_pack_np(bf16_unpack_np(u)), u):
+        raise AssertionError("bf16 round-trip is not identity")
+    if not np.array_equal(bf16_unpack_np(u).view(np.uint32) & 0xFFFF, np.zeros(4096, np.uint32)):
+        raise AssertionError("bf16 unpack lower bits must be zero")
     # max rel error <= 2^-8
     rel = np.abs(bf16_unpack_np(u) - rnd) / np.maximum(np.abs(rnd), 1e-30)
-    assert float(rel.max()) <= 2.0 ** -8 + 1e-9, float(rel.max())
-    assert KV_BYTES_PER_TOKEN == 2 * KV_BYTES_PER_TOKEN_BF16
-    assert KV_BYTES_PER_BLOCK == 2 * KV_BYTES_PER_BLOCK_BF16
-    assert KV_BYTES_PER_TOKEN_BF16 == 76800 and KV_BYTES_PER_BLOCK_BF16 == 1228800
+    if float(rel.max()) > 2.0 ** -8 + 1e-9:
+        raise AssertionError(f"bf16 max rel err too large: {float(rel.max())}")
+    if KV_BYTES_PER_TOKEN != 2 * KV_BYTES_PER_TOKEN_BF16:
+        raise AssertionError("KV bytes per token must be exactly 2x")
+    if KV_BYTES_PER_BLOCK != 2 * KV_BYTES_PER_BLOCK_BF16:
+        raise AssertionError("KV bytes per block must be exactly 2x")
+    if not (KV_BYTES_PER_TOKEN_BF16 == 76800 and KV_BYTES_PER_BLOCK_BF16 == 1228800):
+        raise AssertionError("bf16 KV byte constants changed")
     return {"rne_ties_to_even": True, "roundtrip": True, "max_rel_err": float(rel.max()),
             "kv_token_bytes_fp32": KV_BYTES_PER_TOKEN,
             "kv_token_bytes_bf16": KV_BYTES_PER_TOKEN_BF16,
@@ -734,15 +798,33 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
     info = {phase, step, pos, token_index, done, t}. Callback errors are swallowed."""
     if policy is None:
         policy = mode
-    assert policy in POLICIES, policy
-    assert admit_order in ("fifo", "longest"), admit_order
+    if policy not in POLICIES:
+        raise ValueError(f"policy must be one of {POLICIES}, got {policy!r}")
+    if admit_order not in ("fifo", "longest"):
+        raise ValueError(f"admit_order must be 'fifo' or 'longest', got {admit_order!r}")
     R = len(prompts)
+    if R < 1:
+        raise ValueError("prompts must be non-empty")
+    if len(Gs) != R:
+        raise ValueError(f"len(Gs) must equal len(prompts): {len(Gs)} != {R}")
+    for g in Gs:
+        if int(g) < 1:
+            raise ValueError(f"max_new_tokens must be >= 1, got {g!r}")
     max_slots = int(batch_cap)
-    assert max_slots <= eng.max_slots
+    if not (1 <= max_slots <= min(8, eng.max_slots)):
+        raise ValueError(
+            f"batch_cap must be in 1..{min(8, eng.max_slots)}, got {batch_cap!r}")
     max_T = max(len(p) for p in prompts)
     max_G = max(int(g) for g in Gs)
-    assert max_T <= eng.max_S, (max_T, eng.max_S)
-    assert max_T + max_G + 1 <= eng.cap, (max_T, max_G, eng.cap)
+    if max_T > eng.max_S:
+        raise ValueError(f"prompt length {max_T} exceeds max_S {eng.max_S}")
+    if max_T + max_G + 1 > eng.cap:
+        raise ValueError(
+            f"max_T + max_G + 1 = {max_T + max_G + 1} exceeds cap {eng.cap}")
+    for p in prompts:
+        for t in p:
+            if not (0 <= int(t) < r9.VOCAB):
+                raise ValueError(f"prompt token id must be in 0..{r9.VOCAB - 1}, got {t!r}")
     mem0 = r9.mem_info()
     t_start = time.perf_counter()
     states = [ReqState(i, p, g, t_start) for i, (p, g) in enumerate(zip(prompts, Gs))]
@@ -781,6 +863,9 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
                 payloads = payloads[:-1]
                 hit = hb * BLOCK
             if hit > 0:
+                if any(pl is None for pl in payloads[:hb]):
+                    raise ValueError("prefix template block has no KV payload; pass "
+                                     "template_payloads or use warm_prefix")
                 eng.copy_blocks_in(slot, payloads)
         st.slot, st.hit_tokens, st.pos = slot, hit, hit
         st.phase = "prefill"
@@ -965,7 +1050,8 @@ def cmd_selftest(args):
     tok = r9.get_tokenizer()
     stream = wiki_stream(tok)
     prefix48 = chat_prefix_ids(tok)
-    assert len(prefix48) == 48, len(prefix48)
+    if len(prefix48) != 48:
+        raise RuntimeError(f"expected 48-token chat prefix, got {len(prefix48)}")
     nt = args.threads
     out = {"load_s": eng.load_s, "code_bytes_mb": eng.code_bytes_mb, "nthreads": nt,
            "kv_dtype": kv_dtype,
@@ -1171,6 +1257,9 @@ def cmd_selftest(args):
     a = out["a_prefill_offset0_vs_round9"]
     a_ok = ((a["logits_bit_exact"] and a["hidden_bit_exact"]) if kv_dtype == "fp32"
             else (a["argmax_equal"] and a.get("kv_canonical_bf16", False)))
+    f_ok = bool(out["f_fast_b1_vs_mode1_greedy"]["all_equal"])
+    g_ok = all(out["g_prefix_cache_unit"].values())
+    h_ok = all(v for v in out["h_bf16_unit"].values() if isinstance(v, bool))
     out["all_ok"] = bool(
         a_ok
         and out["b_chunked_2x64_vs_full_128"]["logits_bit_exact"]
@@ -1182,11 +1271,13 @@ def cmd_selftest(args):
         and out["d_batched_varlen_vs_single"]["greedy_gens_equal"]
         and out["e_continuous_chunk32_cache_vs_single"]["all_equal"]
         and out["e2_refill_full_chunk_cache_vs_single"]["all_equal"]
-        and lanes_ok)
+        and lanes_ok
+        and f_ok and g_ok and h_ok)
     log("[selftest]", json.dumps({k: v for k, v in out.items() if k not in ("e_continuous_chunk32_cache_vs_single",)}, ensure_ascii=False)[:2000])
     log("[selftest] e all_equal:", out["e_continuous_chunk32_cache_vs_single"]["all_equal"],
         "f:", out["f_fast_b1_vs_mode1_greedy"]["match"], "ALL_OK:", out["all_ok"])
     merge_results({"selftest": out})
+    return bool(out["all_ok"])
 
 
 def gen_single_engine_after(eng, prompt, hit, lg_first, G, nthreads, slot, eos=EOS):
@@ -1298,7 +1389,8 @@ def cmd_bench_sched(args):
     P_list = [int(x) for x in str(getattr(args, "prefix", "32") or "32").split(",")]
     pol_raw = getattr(args, "policy", None) or "static,continuous,refill"
     policies = [x.strip() for x in str(pol_raw).split(",") if x.strip()]
-    assert all(p in POLICIES for p in policies), policies
+    if not all(p in POLICIES for p in policies):
+        raise ValueError(f"unknown policy in {policies!r}; allowed: {POLICIES}")
     if getattr(args, "chunk_size", None) is None:
         chunks = [64, 0]
     elif isinstance(args.chunk_size, int):
@@ -1307,7 +1399,8 @@ def cmd_bench_sched(args):
         chunks = [int(x) for x in str(args.chunk_size).split(",")]
     order_raw = getattr(args, "admit_order", None) or "fifo"
     orders = [x.strip() for x in str(order_raw).split(",") if x.strip()]
-    assert all(o in ("fifo", "longest") for o in orders), orders
+    if not all(o in ("fifo", "longest") for o in orders):
+        raise ValueError(f"admit_order must be fifo or longest, got {orders!r}")
     variants = []
     for p in policies:
         for c in ([0] if p == "static" else chunks):
@@ -1374,7 +1467,8 @@ def cmd_bench_sched(args):
 
     ver_pol = getattr(args, "verify", "") or ""
     if ver_pol:
-        assert ver_pol in POLICIES, ver_pol
+        if ver_pol not in POLICIES:
+            raise ValueError(f"unknown verify policy {ver_pol!r}; allowed: {POLICIES}")
         prompts, Gs = build_bench_prompts(tok, stream, 8, P=32)
         for i in range(8):
             prompts[i] = prompts[i][:80]
@@ -1840,11 +1934,13 @@ def main():
     args = ap.parse_args()
     if args.cmd == "build":
         log(build_service_dll(force=True))
-    elif args.cmd == "selftest":
-        cmd_selftest(args)
-    elif args.cmd == "prefix":
+        return 0
+    if args.cmd == "selftest":
+        return 0 if cmd_selftest(args) else 1
+    if args.cmd == "prefix":
         cmd_prefix(args)
-    elif args.cmd == "bench":
+        return 0
+    if args.cmd == "bench":
         if args.policy:
             pols = [x.strip() for x in args.policy.split(",") if x.strip()]
             if "static" not in pols:
@@ -1853,22 +1949,34 @@ def main():
             cmd_bench_sched(args)
         else:
             cmd_bench(args)
-    elif args.cmd == "bench_sched":
+        return 0
+    if args.cmd == "bench_sched":
         cmd_bench_sched(args)
-    elif args.cmd == "bench12":
+        return 0
+    if args.cmd == "bench12":
         cmd_bench_t12(args)
-    elif args.cmd == "benchfix":
+        return 0
+    if args.cmd == "benchfix":
         cmd_bench_fix(args)
-    elif args.cmd == "benchb1":
+        return 0
+    if args.cmd == "benchb1":
         cmd_bench_b1(args)
-    elif args.cmd == "merge":
+        return 0
+    if args.cmd == "merge":
         cmd_merge(args)
-    elif args.cmd == "all":
-        cmd_selftest(args)
-        cmd_prefix(args)
-        cmd_bench(args)
-        cmd_merge(args)
+        return 0
+    if args.cmd == "all":
+        ok = cmd_selftest(args)
+        try:
+            cmd_prefix(args)
+            cmd_bench(args)
+            cmd_merge(args)
+        except Exception as e:
+            log(f"[all] failed: {type(e).__name__}: {e}")
+            return 1
+        return 0 if ok else 1
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

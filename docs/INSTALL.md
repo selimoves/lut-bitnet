@@ -69,6 +69,20 @@ python -m lut_bitnet build-cache --model-dir /path/to/bitnet-2b4t --what decode_
 
 Другой каталог модели задаётся `--model-dir PATH` или переменной `LUT_BITNET_MODEL_DIR`.
 
+По умолчанию LUT-кэши (`lut_codes/`) и кэш int8 `lm_head` (`lm_head_int8.bin`) пишутся в
+каталог модели. Для модели, смонтированной только для чтения (например, `-v ...:/model:ro`),
+задайте записываемый каталог кэшей переменной `LUT_BITNET_CACHE_DIR`:
+
+```bash
+LUT_BITNET_CACHE_DIR=/tmp/cache python -m lut_bitnet generate "The capital of France is" -n 8
+```
+
+Тогда кэши создаются в `$LUT_BITNET_CACHE_DIR/lut_codes/` и
+`$LUT_BITNET_CACHE_DIR/lm_head_int8.bin`, а каталог модели не изменяется. Предварительный
+`build-cache` не обязателен: в каталоге модели достаточно `model.safetensors` и
+`tokenizer.json`, недостающие коды соберутся в `LUT_BITNET_CACHE_DIR` при первом запуске.
+Без этой переменной пути кэшей остаются прежними (внутри каталога модели).
+
 ## Проверка и первый запуск
 
 ```bash
