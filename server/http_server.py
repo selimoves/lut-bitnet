@@ -1,7 +1,7 @@
 """Minimal single-worker HTTP server for lut-bitnet (stdlib only).
 
 Endpoints:
-  GET  /health   -> {"status":"ok","model":"bitnet-2b4t","threads":6,"version":"0.1.0"}
+  GET  /health   -> {"status":"ok","model":"bitnet-2b4t","threads":6,"version":"0.1.1"}
   POST /generate -> JSON body {"prompt": str, "max_new_tokens": int = 32,
                                "stream": bool = false, "add_bos": bool = true}
        stream=false: JSON stats + text/token_ids
@@ -182,20 +182,33 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         if not self._conn_sem.acquire(blocking=False):
             body = json.dumps({'error': 'too many connections'}).encode('utf-8')
             try:
+                # Read the request first: sending 503 before the client writes can
+                # race a RST on Windows and lose the response. Bound time/bytes in
+                # the accept loop.
+                request.settimeout(0.2)
+                data = b''
+                need = None
+                while len(data) < 65536:
+                    chunk = request.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                    if b'\r\n\r\n' in data:
+                        head, rest = data.split(b'\r\n\r\n', 1)
+                        for line in head.split(b'\r\n')[1:]:
+                            if line.lower().startswith(b'content-length:'):
+                                try:
+                                    need = int(line.split(b':', 1)[1].strip())
+                                except ValueError:
+                                    need = 0
+                                break
+                        if need is None or len(rest) >= need:
+                            break
                 request.sendall(
                     b'HTTP/1.1 503 Service Unavailable\r\n'
                     b'Content-Type: application/json; charset=utf-8\r\n'
                     b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n'
                     b'Connection: close\r\n\r\n' + body)
-                # Drain briefly so closing with an unread request body does not RST
-                # the response away on Windows.
-                request.settimeout(0.05)
-                drained = 0
-                while drained < 65536:
-                    chunk = request.recv(4096)
-                    if not chunk:
-                        break
-                    drained += len(chunk)
             except OSError:
                 pass
             self.shutdown_request(request)

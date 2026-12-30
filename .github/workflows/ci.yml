@@ -70,13 +70,13 @@ jobs:
       - name: Entry points, C core, kernel test, wheel
         run: |
           lut-bitnet --help
-          lut-bitnet --version | grep -qx 0.1.0
+          lut-bitnet --version | grep -qx 0.1.1
           python -m lut_bitnet --help
           python -m pip wheel . --no-deps -w dist
-          python -m zipfile -l dist/lut_bitnet-0.1.0-py3-none-any.whl | grep -q "lut_bitnet/csrc/bitnet_lut.c"
+          python -m zipfile -l dist/lut_bitnet-0.1.1-py3-none-any.whl | grep -q "lut_bitnet/csrc/bitnet_lut.c"
           python -m pip install --no-deps --target /tmp/whl dist/*.whl
           cd /tmp
-          PYTHONPATH=/tmp/whl python -c "import lut_bitnet; assert lut_bitnet.__file__.startswith('/tmp/whl'), lut_bitnet.__file__; assert lut_bitnet.__version__ == '0.1.0', lut_bitnet.__version__; print(lut_bitnet.__version__, lut_bitnet.__file__)"
+          PYTHONPATH=/tmp/whl python -c "import lut_bitnet; assert lut_bitnet.__file__.startswith('/tmp/whl'), lut_bitnet.__file__; assert lut_bitnet.__version__ == '0.1.1', lut_bitnet.__version__; print(lut_bitnet.__version__, lut_bitnet.__file__)"
           cd "$GITHUB_WORKSPACE"
           python build.py
           python -m pytest tests -q -k "kernel_exact_int"

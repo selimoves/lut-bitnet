@@ -8,7 +8,7 @@
 
 - **C-ядро** (`lut_bitnet/csrc/bitnet_lut.c`): AVX2/OpenMP + спиновый пул; тернарные матрицы кодируются в таблицы (k5/T8 для decode, k4/T4 для prefill/batch), fused-шаг на 30 слоёв, C-нормы/ReLU²/внимание/RoPE, BF16 `lm_head`.
 - **Python-пакет `lut_bitnet`**: `Runtime`, `generate` / `prefill` / `batch_generate`, потоковый вывод, кэш LUT-кодов, CLI.
-- **Сервисный слой** (`service/`): prefix-KV-кэш, батчевый decode B≤8, continuous/static batching, TTL/tenant-квоты (референсный прототип).
+- **Сервисный слой** (`service/`): prefix-KV-кэш, батчевый decode B≤8, bf16-KV, 4-полосный батч B≤4, планировщик `static`/`continuous`/`refill`/`decode-priority`, длинный контекст до S=2048, TTL/tenant-квоты (референсный прототип).
 - **Бенчмарк и тесты**: `bench.py`, `lut_bitnet/bench.py`, `tests/` (pytest), `selftest`.
 
 ## Точность и скорость (кратко)
@@ -21,7 +21,7 @@
 - **`lm_head` (выходной словарь):** ~18–25 мс (28–38% decode) — упирается в DRAM-полку (~33–35 ГБ/с); точные оптимизации дают <3–5%. Есть экспериментальный lossy-режим `Runtime(lm_head_dtype="int8")` / `LUT_BITNET_LM_HEAD=int8` (int8 weight-only, per-row scale, только `lm_head`): слой ×1.8–2.0, decode ×1.12–1.16, RSS −312 МБ, NLL +0.00155 (+0.048%), argmax 98.4%; по умолчанию остаётся точный BF16. Подробности — `docs/LM_HEAD.md`.
 - **Сравнение с bitnet.cpp:** мы быстрее на 6 потоках в decode (×1.37) и prefill (×1.3–1.5) и точнее (bitnet.cpp использует int8-активации: NLL +0.003, top-1 97.0%); на 1 потоке bitnet.cpp быстрее в decode (×1.2). Числа зависят от машины и фоновой нагрузки.
 
-## Установка (v0.1.0)
+## Установка (v0.1.1)
 
 Подробно — [docs/INSTALL.md](docs/INSTALL.md), история — [CHANGELOG.md](CHANGELOG.md).
 
@@ -128,9 +128,10 @@ curl -s -X POST http://127.0.0.1:8000/generate -H "Content-Type: application/jso
 ```
 
 - `GET /health`, `POST /generate` (`stream: false` → JSON, `stream: true` → SSE `token`/`done`/`error`).
-- Один воркер, один `Runtime`, запросы сериализуются блокировкой (health отвечает и во время генерации); только greedy; без auth/TLS/CORS — для localhost/за reverse proxy.
+- Один воркер, один `Runtime`, запросы сериализуются блокировкой (health отвечает и во время генерации); только greedy.
+- **Безопасность:** `POST /generate` до чтения тела требует `Content-Type: application/json` (иначе `415`), проверяет `Host` и (если есть) `Origin` по `--allow-host` (по умолчанию `localhost,127.0.0.1,::1`, иначе `403`) и при заданном `--api-key`/`LUT_BITNET_API_KEY` — `Authorization: Bearer <key>` или `X-API-Key: <key>` (иначе `401`); `GET /health` открыт. `--max-connections` (по умолчанию 64) ограничивает одновременные соединения (`503` сверх лимита). TLS нет, CORS-заголовки не отдаются; по умолчанию ключ не требуется — наружу только за reverse proxy с TLS и аутентификацией.
 - Тесты: `python -m pytest server/test_http.py -q` (mock-тесты без модели + реальные, если есть веса).
-- **Батчевый вариант — `server/batched_server.py`:** очередь → воркер собирает до 8 запросов (`--batch-size`, `--max-wait-ms`) → `run_schedule_svc` с политикой `refill` (`chunk_size=0`, `admit_order=longest`) + prefix-KV-кэш; JSON и **SSE** (`stream=true`: события `token`/`done`/`error` по мере генерации, обрыв клиента не ломает батч), лимиты `max_S=192`/`cap=224`, очередь 64. На 8 одновременных запросах: throughput **×4.9–7.2** к последовательному серверу (27–33 против 5–6 ток/с на 6–12 потоках с prefix), TTFT p50 0,9–1,3 с против 10–17 с (batched SSE: TTFT p50 0,99 с против 7,44 с у single-worker SSE). Подробности/замеры — `server/BATCHED.md`, тесты — `python -m pytest server/test_batched.py server/test_batched_stream.py -q`.
+- **Батчевый вариант — `server/batched_server.py`:** очередь → воркер собирает до 8 запросов (`--batch-size`, `--max-wait-ms`) → `run_schedule_svc` с политикой `refill` (`chunk_size=0`, `admit_order=longest`) + prefix-KV-кэш; JSON и **SSE** (`stream=true`: события `token`/`done`/`error` по мере генерации, обрыв клиента не ломает батч), лимиты `max_S=192`/`cap=224`, очередь 64, `--queue-timeout-ms` (таймаут ожидания в очереди для `stream=false`, по умолчанию 0 = выключено), те же `--api-key`/`--allow-host`/`--max-connections`. На 8 одновременных запросах: throughput **×4.9–7.2** к последовательному серверу (27–33 против 5–6 ток/с на 6–12 потоках с prefix), TTFT p50 0,9–1,3 с против 10–17 с (batched SSE: TTFT p50 0,99 с против 7,44 с у single-worker SSE). Подробности/замеры — `server/BATCHED.md`, тесты — `python -m pytest server/test_batched.py server/test_batched_stream.py -q`.
 
 ## Docker
 
@@ -141,7 +142,7 @@ docker run --rm -v /path/to/bitnet-2b4t:/model:ro \
   python3 -m lut_bitnet generate "The capital of France is" -n 16 -t 6
 ```
 
-`Dockerfile` (Ubuntu 24.04 + gcc + python3 + numpy + `tokenizers<1`) собирает ядро и сервис с `LUT_BITNET_MARCH=x86-64-v3` (требуется CPU с AVX2/FMA); модель в образ не входит (монтируется только для чтения, LUT-кэши пишутся в `/tmp/cache` через `LUT_BITNET_CACHE_DIR`). Без `pyarrow` сервисный `selftest`/`prefix` используют встроенный fallback-текст вместо WikiText-2. В CI (`docker-linux`) проверяются только сборка образа и `--help` для пакета и сервиса: `service selftest` с весами в CI не запускается, т.к. модель (~1.2 ГБ) не скачивается; безвесовой smoke — сборка `.so`, загрузка через `ctypes` и `--help`. `.dockerignore` исключает из контекста сборки `models/`, `data/`, `*.safetensors`, `*.bin`, `build/`, `dist/` и `*.egg-info/`.
+`Dockerfile` (Ubuntu 24.04 + gcc + python3 + numpy + `tokenizers<1`) собирает ядро и сервис с `LUT_BITNET_MARCH=x86-64-v3` (требуется CPU с AVX2/FMA), без `ENTRYPOINT` и с `CMD ["bash"]` (команду запуска передавайте аргументами `docker run`); модель в образ не входит (монтируется только для чтения, LUT-кэши пишутся в `/tmp/cache` через `LUT_BITNET_CACHE_DIR`). Без `pyarrow` сервисный `selftest`/`prefix` используют встроенный fallback-текст вместо WikiText-2. В CI (`docker-linux`) проверяются только сборка образа и `--help` для пакета и сервиса: `service selftest` с весами в CI не запускается, т.к. модель (~1.2 ГБ) не скачивается; безвесовой smoke — сборка `.so`, загрузка через `ctypes` и `--help`. `.dockerignore` исключает из контекста сборки `models/`, `data/`, `*.safetensors`, `*.bin`, `build/`, `dist/` и `*.egg-info/`.
 
 ## Структура
 
@@ -153,23 +154,23 @@ lut-bitnet/
   service/                      сервисный прототип (service.py, compat.py, bitnet_service.c)
   server/                       HTTP/SSE-сервер поверх Runtime (http_server.py, тесты, README)
   scripts/download_model.py     загрузка весов/токенизатора с Hugging Face
-  tests/                        pytest-тесты (нужны веса; kernel-тест работает без них)
+  tests/                        pytest-тесты (часть работает без весов: kernel_exact_int, service_contract, cache_dir; остальные требуют веса)
   LICENSE                       MIT (наш код)
 ```
 
 ## Ограничения
 
-- Ядро и сервис: Windows и Linux x86-64 (Linux проверен в Ubuntu 24.04: `.so`, полный `pytest tests` с весами — 10 passed; `service selftest` fp32/bf16 и `prefix` — OK); ARM/GPU-порты не сделаны.
+- Ядро и сервис: Windows и Linux x86-64; ARM/GPU-порты не сделаны. Фактический прогон (Windows 11, 30.12.2026, с весами): `pytest tests` — 32 passed (0 skipped); `server/test_http.py` + `server/test_batched.py` + `server/test_batched_stream.py` — 46 passed (35 mock + 11 real). Linux (Ubuntu 24.04/Docker) проверялся ранее: `.so`, `service selftest` fp32/bf16 — `ALL_OK`; полный Linux-прогон после Block 3–4 не повторялся.
 - Только архитектура BitNet-2B4T и формат весов HF safetensors (U8 packed ternary + BF16 scale); другие модели не поддерживаются.
 - «Точность» — относительно fp32-эталона на тех же деквантованных весах, а не относительно оригинального BF16-инференса HF.
 - Скорость измерена на Ryzen 5 5500U (6C/12T, AVX2/FMA, без AVX-512/VNNI); на другом железе и под фоновой нагрузкой числа меняются. Дефолт — 6 потоков: 12 спин-потоков под сильным фоном дают хвосты.
-- Сервис — референсный прототип: нет HTTP/стриминга, bf16-KV, preemption/paged KV.
+- Сервисный слой — референсный прототип: нет preemption/paged KV и отмены запроса, уже взятого в батч; HTTP-серверы (`server/`) — только greedy, без TLS, API-ключ опционален, чужие `Host`/`Origin` отклоняются.
 - Пул потоков (C spin-pool) общий на путь DLL и освобождается только при закрытии последнего активного `Runtime`; повторное использование закрытого `Runtime` бросает `RuntimeError("Runtime is closed")`.
 - Веса модели не входят в репозиторий; их лицензия — лицензия модели BitNet-2B4T. Код `bitnet.cpp` не включён.
 
 ## Дорожная карта
 
-- Сделано: Linux x86-64 порт ядра и сервиса + CI/Docker, HTTP/SSE-сервер и батчевый HTTP-сервер, bf16-KV, 4-полосный батч B≤4, политика `refill`, длинный контекст до S=2048, упаковка v0.1.0 (`pip install -e .`, Docker), исследование `lm_head` (DRAM-bound; опциональный int8-режим).
+- Сделано: Linux x86-64 порт ядра и сервиса + CI/Docker, HTTP/SSE-сервер и батчевый HTTP-сервер, bf16-KV, 4-полосный батч B≤4, политика `refill`, длинный контекст до S=2048, упаковка v0.1.0 (`pip install -e .`, Docker), исследование `lm_head` (DRAM-bound; опциональный int8-режим), hardening и релиз v0.1.1 (аудит, HTTP-защита/очередь, `LUT_BITNET_CACHE_DIR`, C-хвосты/пул/lifecycle).
 - Осталось: ARM/GPU-порты, GPU-ready QAT SmolLM2-135M → ternary и валидация сертифицированного слоя на GPU/ARM (скрипты — в исследовательском репозитории).
 
 ## Лицензия

@@ -103,7 +103,7 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
 
 ```json
 {"status": "ok", "batched": true, "threads": 6, "model": "bitnet-2b4t",
- "version": "1.0", "queue": 0, "busy_batch": 0}
+ "version": "0.1.1", "queue": 0, "busy_batch": 0}
 ```
 
 `queue` — число ожидающих запросов в очереди; `busy_batch` — размер батча, который
@@ -287,7 +287,7 @@ add_bos=True)` (проверено на промптах тестов). Деко
 `tokenizer.decode(ids, skip_special_tokens=True)`. Greedy-токены сервисного движка
 (`SvcEngine` + `run_schedule_svc`) совпадают с `Runtime.generate` на тестовых промптах
 (оба значения `add_bos`), см. `test_real_greedy_matches_runtime`. Префикс-кэш и батчевый
-decode сервиса бит-в-бит с одиночным `B=1` (см. `service/selftest.py` / `service/SCHEDULER.md`).
+decode сервиса бит-в-бит с одиночным `B=1` (см. `service/service.py selftest` / `service/SCHEDULER.md`).
 При `bf16` KV результат не обязан быть бит-в-бит с fp32 (см. `service/BF16_KV.md`).
 
 ## Замеры
@@ -450,7 +450,8 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
   (4 одновременных stream-запроса, токены/текст совпадают с `Runtime.generate` и
   non-stream batched, первый токен приходит до конца батча, обрыв одного клиента не
   ломает остальных, 401/403/415/503 и keep-alive; вместе с `test_http.py` и
-  `test_batched.py` — 46 passed (Windows, с моделью; mock-часть — 35 passed).
+  `test_batched.py` — 46 passed (Windows, 30.12.2026, с моделью; mock-часть — 35 passed,
+  11 real; полный прогон ~110 с, mock ~25 с).
 - `service/test_lanes.py` — bit-exact B1..B4; `service/service.py selftest --threads 6`
   (fp32 и bf16) — `ALL_OK: True` на Windows и в Docker Linux. Попутно исправлен баг
   bf16 `gen_single_fast`: в `service/bitnet_service.c` локальный `BnLmArg` не
@@ -458,17 +459,18 @@ python server/bench_batched.py --threads 6,12 --reps 2 --out server/bench_result
   указатель → access violation); теперь `Q=NULL`, `scales=NULL`.
 - Docker (`lut-bitnet-test`, Ubuntu 24.04): `python3 build.py` + `service/service.py
   build`, затем `pytest server/test_batched.py server/test_batched_stream.py -q` —
-  **29 passed** на момент до Block 3 (94.9 с, включая real-тесты); после Block 3
-  Linux-прогон не повторялся (Windows: 46 passed).
+  **29 passed** на момент до Block 3 (94.9 с, включая real-тесты); после Block 3–4
+  Linux-прогон не повторялся (Windows, 30.12.2026: 46 passed — `test_http.py` 12,
+  `test_batched.py` 21, `test_batched_stream.py` 13; из них mock 35 / real 11).
 - живой сервер (`curl`/urllib), 8 одновременных запросов, замеры `bench_batched.py`.
 - `refill` vs `static` на R=8/B=4 и R=16/B=8 (см. таблицу).
 
-Проверено в Docker (`lut-bitnet-test`, Ubuntu 24.04, gcc, Python 3.10, репозиторий и
-модель смонтированы в `/work` и `/model`): `python3 build.py`, `python3 service/service.py
-build`, затем `python3 -m pytest server/test_batched.py -q` → **17 passed** (50.4 с,
-включая real-тесты с моделью); на Windows `server/test_batched.py` — 17 passed (38.4 с),
-`server/test_http.py` — 9 passed (14.9 с). Живой CLI-сервер на Windows: `/health` 200,
-`/generate` 200 (`batch_size=1`, `text=" Paris. ..."`), `curl.exe /health` → 200.
+Исторические прогоны (до Block 3–4, для сравнения): в Docker (`lut-bitnet-test`, Ubuntu 24.04,
+gcc, Python 3.10, репозиторий и модель смонтированы в `/work` и `/model`) `python3 build.py`,
+`python3 service/service.py build`, затем `python3 -m pytest server/test_batched.py -q` →
+**17 passed** (50.4 с, включая real-тесты с моделью); на Windows `server/test_batched.py` —
+17 passed (38.4 с), `server/test_http.py` — 9 passed (14.9 с). Живой CLI-сервер на Windows:
+`/health` 200, `/generate` 200 (`batch_size=1`, `text=" Paris. ..."`), `curl.exe /health` → 200.
 (`stream=true` теперь SSE, см. выше; старый 400-тест удалён.)
 
 Не проверено / ограничения замеров:

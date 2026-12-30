@@ -1,4 +1,4 @@
-# Установка lut-bitnet v0.1.0
+# Установка lut-bitnet v0.1.1
 
 ## Требования
 
@@ -33,7 +33,7 @@ python build.py                      # C-ядро -> build/bitnet_lut.{dll,so}
 
 ```bash
 python -m pip wheel . --no-deps -w dist
-python -m pip install dist/lut_bitnet-0.1.0-py3-none-any.whl
+python -m pip install dist/lut_bitnet-0.1.1-py3-none-any.whl
 ```
 
 В wheel нет `build.py`, а `build/` не попадает в `site-packages`, поэтому библиотеку
@@ -51,12 +51,25 @@ docker run --rm -v /path/to/bitnet-2b4t:/model:ro \
 ```
 
 `Dockerfile` (Ubuntu 24.04 + gcc + python3 + numpy + `tokenizers<1`) собирает ядро и сервис с
-`LUT_BITNET_MARCH=x86-64-v3` (нужен CPU с AVX2/FMA); модель в образ не входит — монтируется
+`LUT_BITNET_MARCH=x86-64-v3` (нужен CPU с AVX2/FMA), без `ENTRYPOINT` и с `CMD ["bash"]`
+(команду запуска передавайте аргументами `docker run`); модель в образ не входит — монтируется
 только для чтения в `/model`, кэши (`lut_codes/`, `lm_head_int8.bin`) пишутся в `/tmp/cache`.
 На Linux зависимости ставятся через `python3 -m pip`. `.dockerignore` исключает из контекста
 сборки `models/`, `data/`, `*.safetensors`, `*.bin`, `build/`, `dist/` и `*.egg-info/`. В CI
 `service selftest` с весами не запускается (модель ~1.2 ГБ не скачивается): безвесовой smoke —
 сборка `.so`, загрузка через `ctypes` и `--help` для пакета и сервиса.
+
+Вне Docker `LUT_BITNET_MARCH` действует и на `python build.py`, и на `service/service.py build`
+(по умолчанию `native`). Для HTTP-серверов `server/http_server.py` и `server/batched_server.py`:
+
+```bash
+python server/http_server.py --host 127.0.0.1 --port 8000 --threads 6
+# опционально: --api-key <key> (или env LUT_BITNET_API_KEY), --allow-host host1,host2, --max-connections 64
+```
+
+`POST /generate` требует `Content-Type: application/json` и проверяет `Host`/`Origin`
+(`--allow-host`, по умолчанию loopback); без `--api-key` аутентификации нет, TLS нет — наружу
+только через reverse proxy. Подробности — `server/README.md`, `server/BATCHED.md`.
 
 ## Загрузка модели
 

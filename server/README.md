@@ -39,7 +39,7 @@ python server\http_server.py --host 127.0.0.1 --port 8000 --threads 6
 Открыт без API-ключа, `Content-Type` и `Host`/`Origin`-фильтра.
 
 ```json
-{"status": "ok", "model": "bitnet-2b4t", "threads": 6, "version": "10.0"}
+{"status": "ok", "model": "bitnet-2b4t", "threads": 6, "version": "0.1.1"}
 ```
 
 ### `POST /generate`
