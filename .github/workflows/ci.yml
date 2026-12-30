@@ -42,9 +42,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc
           python -m pip install numpy pytest
-      - name: Build C core, kernel self-check, HTTP mock tests
+      - name: Build C core, kernel self-check, HTTP mock tests, build service .so
         run: |
           gcc --version | head -1
           python build.py
           python -m pytest tests -q -k "kernel_exact_int"
           python -m pytest server/test_http.py -q -k "not real"
+          python service/service.py build

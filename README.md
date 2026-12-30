@@ -22,7 +22,7 @@
 
 ## Требования
 
-- **ОС:** Windows 10/11 (MSYS2 UCRT64 GCC, `.dll`) и Linux x86-64 (GCC + OpenMP, `.so`); проверено в Windows и в Ubuntu 24.04 (Docker/CI). Сервисный слой `service/` пока Windows-only (Win32-потоки/`__declspec`).
+- **ОС:** Windows 10/11 (MSYS2 UCRT64 GCC, `.dll`) и Linux x86-64 (GCC + OpenMP, `.so`), включая сервисный слой `service/` (`.so`); проверено в Windows и в Ubuntu 24.04 (Docker/CI; `service selftest` fp32 и bf16 — `ALL_OK`).
 - **Компилятор:** GCC (MSYS2 UCRT64 15.2 или системный gcc) или `CC=...`; x86-64 с AVX2/FMA.
 - **Python:** 3.10+, `numpy`; `tokenizers<1` (для текстовых промптов; на `tokenizers>=1.0` API `Tokenizer.encode` изменился — рантайм выдаст понятную ошибку), `pyarrow` (опционально, WikiText-2 для бенчмарка), `torch` (только для медленного эталонного теста).
 - **Железо:** 16 ГБ RAM; 6–12 потоков; GPU не требуется.
@@ -117,6 +117,16 @@ curl -s -X POST http://127.0.0.1:8000/generate -H "Content-Type: application/jso
 - Один воркер, один `Runtime`, запросы сериализуются блокировкой (health отвечает и во время генерации); только greedy; без auth/TLS/CORS — для localhost/за reverse proxy.
 - Тесты: `python -m pytest server/test_http.py -q` (mock-тесты без модели + реальные, если есть веса).
 
+## Docker
+
+```bash
+docker build -t lut-bitnet .
+docker run --rm -v /path/to/bitnet-2b4t:/model:ro -e LUT_BITNET_MODEL_DIR=/model lut-bitnet \
+  python3 -m lut_bitnet generate "The capital of France is" -n 16 -t 6
+```
+
+`Dockerfile` (Ubuntu 24.04 + gcc + python3 + numpy + `tokenizers<1`) собирает ядро и сервис; модель в образ не входит (монтируется). Без `pyarrow` сервисный `selftest`/`prefix` используют встроенный fallback-текст вместо WikiText-2.
+
 ## Структура
 
 ```
@@ -133,7 +143,7 @@ lut-bitnet/
 
 ## Ограничения
 
-- Ядро: Windows и Linux x86-64 (Linux проверен в Ubuntu 24.04: сборка `.so`, kernel-тест и полный `pytest tests` с весами — 6 passed, 1 skipped); ARM/GPU-порты и Linux-порт `service/` не сделаны.
+- Ядро и сервис: Windows и Linux x86-64 (Linux проверен в Ubuntu 24.04: `.so`, полный `pytest tests` с весами — 10 passed; `service selftest` fp32/bf16 и `prefix` — OK); ARM/GPU-порты не сделаны.
 - Только архитектура BitNet-2B4T и формат весов HF safetensors (U8 packed ternary + BF16 scale); другие модели не поддерживаются.
 - «Точность» — относительно fp32-эталона на тех же деквантованных весах, а не относительно оригинального BF16-инференса HF.
 - Скорость измерена на Ryzen 5 5500U (6C/12T, AVX2/FMA, без AVX-512/VNNI); на другом железе и под фоновой нагрузкой числа меняются. Дефолт — 6 потоков: 12 спин-потоков под сильным фоном дают хвосты.
@@ -142,8 +152,8 @@ lut-bitnet/
 
 ## Дорожная карта
 
-- Сделано: Linux x86-64 порт ядра + CI, HTTP/SSE-сервер, bf16-KV, 4-полосный батч B≤4, политика `refill`, длинный контекст до S=2048 (тесты/доки).
-- Осталось: Linux-порт `service/`, ARM/GPU-порты, ускорение `lm_head` (24 мс, ~34% decode), GPU-ready QAT SmolLM2-135M → ternary и валидация сертифицированного слоя на GPU/ARM (скрипты — в исследовательском репозитории).
+- Сделано: Linux x86-64 порт ядра и сервиса + CI/Docker, HTTP/SSE-сервер, bf16-KV, 4-полосный батч B≤4, политика `refill`, длинный контекст до S=2048 (тесты/доки).
+- Осталось: ARM/GPU-порты, ускорение `lm_head` (24 мс, ~34% decode), GPU-ready QAT SmolLM2-135M → ternary и валидация сертифицированного слоя на GPU/ARM (скрипты — в исследовательском репозитории).
 
 ## Лицензия
 

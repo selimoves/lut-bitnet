@@ -39,9 +39,11 @@ ROOT = os.path.abspath(os.path.join(HERE, ".."))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 import shutil
+IS_WIN = sys.platform == "win32"
 CSRC = os.path.join(HERE, "bitnet_service.c")
-DLL_PATH = os.path.join(HERE, "build", "bitnet_service.dll")
-GCC = os.environ.get("GCC") or shutil.which("gcc") or r"C:\msys64\ucrt64\bin\gcc.exe"
+DLL_PATH = os.path.join(HERE, "build", "bitnet_service.dll" if IS_WIN else "bitnet_service.so")
+GCC = (os.environ.get("GCC") or os.environ.get("CC") or shutil.which("gcc")
+       or (r"C:\msys64\ucrt64\bin\gcc.exe" if IS_WIN else "gcc"))
 RAW = os.path.join(HERE, "raw")
 OUT = os.path.join(HERE, "results.json")
 
@@ -110,9 +112,15 @@ def build_service_dll(force=False):
     if not force and os.path.exists(DLL_PATH) and os.path.getmtime(DLL_PATH) >= newest:
         return DLL_PATH
     os.makedirs(os.path.dirname(DLL_PATH), exist_ok=True)
-    cmd = [GCC, "-O3", "-march=native", "-funroll-loops", "-fopenmp", "-static-libgcc",
-           "-shared", "-o", DLL_PATH, CSRC, "-lm", "-Wl,-Bstatic", "-lgomp", "-lwinpthread",
-           "-Wl,-Bdynamic"]
+    if IS_WIN:
+        cmd = [GCC, "-O3", "-march=native", "-funroll-loops", "-fopenmp", "-static-libgcc",
+               "-shared", "-o", DLL_PATH, CSRC, "-lm", "-Wl,-Bstatic", "-lgomp", "-lwinpthread",
+               "-Wl,-Bdynamic"]
+    elif sys.platform.startswith("linux"):
+        cmd = [GCC, "-O3", "-march=native", "-funroll-loops", "-fopenmp", "-shared", "-fPIC",
+               "-o", DLL_PATH, CSRC, "-lm"]
+    else:
+        raise RuntimeError(f"unsupported platform {sys.platform!r} (supported: Windows, Linux)")
     env = dict(os.environ)
     env["PATH"] = os.path.dirname(GCC) + os.pathsep + env.get("PATH", "")
     r = subprocess.run(cmd, env=env, capture_output=True, text=True)
@@ -159,11 +167,18 @@ class LoadSampler(threading.Thread):
 
     @staticmethod
     def _raw():
-        k32 = ctypes.windll.kernel32
-        i, k, u = _FILETIME(), _FILETIME(), _FILETIME()
-        k32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u))
-        f = lambda v: (v.high << 32) | v.low
-        return f(i), f(k), f(u)
+        if IS_WIN:
+            k32 = ctypes.windll.kernel32
+            i, k, u = _FILETIME(), _FILETIME(), _FILETIME()
+            k32.GetSystemTimes(ctypes.byref(i), ctypes.byref(k), ctypes.byref(u))
+            f = lambda v: (v.high << 32) | v.low
+            return f(i), f(k), f(u)
+        if sys.platform.startswith("linux"):
+            with open("/proc/stat") as fh:
+                vals = [int(x) for x in fh.readline().split()[1:9]]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)  # idle + iowait
+            return idle, sum(vals) - idle, 0
+        return 0, 0, 0
 
     def run(self):
         prev = self._raw()

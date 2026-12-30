@@ -78,6 +78,7 @@ def wiki_token_stream(tk):
             except Exception:
                 pass
     ids = tk.encode(_FALLBACK_TEXT, add_special_tokens=False).ids
-    if len(ids) < 700:
-        ids = (ids * (700 // max(1, len(ids)) + 1))[:700]
+    need = 96032  # covers service.py selftest/prefix offsets (stream[90000:90032])
+    if len(ids) < need:
+        ids = (ids * (need // max(1, len(ids)) + 1))[:need]
     return np.asarray(ids, dtype=np.int64)

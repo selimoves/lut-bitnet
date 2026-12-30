@@ -128,10 +128,10 @@ static void bitnet_svc_prefill_kv_impl(int kv_bf16, const BitnetLayer *layers, i
         nth = omp_get_num_threads();
 #endif
         (void)nt;
-        float *Tbuf = (float *)_aligned_malloc((size_t)4 * 81 * 8 * sizeof(float) + 64, 64);
-        float *ytmp = (float *)_aligned_malloc((size_t)max_rows * 8 * sizeof(float) + 64, 64);
-        float *relu_tmp = (float *)_aligned_malloc((size_t)inter * sizeof(float) + 64, 64);
-        float *sc = (float *)_aligned_malloc((size_t)2 * maxL * sizeof(float) + 64, 64);
+        float *Tbuf = (float *)BN_ALLOC((size_t)4 * 81 * 8 * sizeof(float) + 64);
+        float *ytmp = (float *)BN_ALLOC((size_t)max_rows * 8 * sizeof(float) + 64);
+        float *relu_tmp = (float *)BN_ALLOC((size_t)inter * sizeof(float) + 64);
+        float *sc = (float *)BN_ALLOC((size_t)2 * maxL * sizeof(float) + 64);
         double tp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, tnow = 0.0;
 #ifdef _OPENMP
         double tprev = prof ? omp_get_wtime() : 0.0;
@@ -231,16 +231,16 @@ static void bitnet_svc_prefill_kv_impl(int kv_bf16, const BitnetLayer *layers, i
         }
         if (prof && tid == 0) for (int i = 0; i < 8; i++) prof[i] = tp[i];
 #undef PMARKS
-        _aligned_free(Tbuf);
-        _aligned_free(ytmp);
-        _aligned_free(relu_tmp);
-        _aligned_free(sc);
+        BN_FREE(Tbuf);
+        BN_FREE(ytmp);
+        BN_FREE(relu_tmp);
+        BN_FREE(sc);
     }
-    _aligned_free(xv);
-    _aligned_free(xb);
+    BN_FREE(xv);
+    BN_FREE(xb);
 }
 
-__declspec(dllexport) void bitnet_svc_prefill_kv(
+BN_API void bitnet_svc_prefill_kv(
     const BitnetLayer *layers, int n_layers, float *h, int S, int offset,
     const float *cos_tab, const float *sin_tab, float *const *kc_layers,
     float *const *vc_layers, float *x, float *xff, float *attn_out, int hidden,
@@ -253,7 +253,7 @@ __declspec(dllexport) void bitnet_svc_prefill_kv(
                                nthreads, do_lm_head, prof);
 }
 
-__declspec(dllexport) void bitnet_svc_prefill_kv_bf16(
+BN_API void bitnet_svc_prefill_kv_bf16(
     const BitnetLayer *layers, int n_layers, float *h, int S, int offset,
     const float *cos_tab, const float *sin_tab, unsigned short *const *kc_layers,
     unsigned short *const *vc_layers, float *x, float *xff, float *attn_out, int hidden,
@@ -309,11 +309,11 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
         nth = omp_get_num_threads();
 #endif
         (void)nt;
-        float *Tbuf = (float *)_aligned_malloc((size_t)4 * 81 * lanes * sizeof(float) + 64, 64);
-        float *ytmp = (float *)_aligned_malloc((size_t)max_rows * lanes * sizeof(float) + 64, 64);
-        float *relu_tmp = (float *)_aligned_malloc((size_t)inter * sizeof(float) + 64, 64);
-        float *scores = (float *)_aligned_malloc((size_t)maxL * sizeof(float) + 64, 64);
-        float *probs = (float *)_aligned_malloc((size_t)maxL * sizeof(float) + 64, 64);
+        float *Tbuf = (float *)BN_ALLOC((size_t)4 * 81 * lanes * sizeof(float) + 64);
+        float *ytmp = (float *)BN_ALLOC((size_t)max_rows * lanes * sizeof(float) + 64);
+        float *relu_tmp = (float *)BN_ALLOC((size_t)inter * sizeof(float) + 64);
+        float *scores = (float *)BN_ALLOC((size_t)maxL * sizeof(float) + 64);
+        float *probs = (float *)BN_ALLOC((size_t)maxL * sizeof(float) + 64);
         int r0, r1;
         split_range(max_rows, tid, nth, &r0, &r1);  // placeholder, recomputed per group
         double tp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, tnow = 0.0;
@@ -479,16 +479,16 @@ static void bitnet_svc_batch_decode_impl(int kv_bf16, const BitnetLayer *layers,
         }
         if (prof && tid == 0) for (int i = 0; i < 8; i++) prof[i] = tp[i];
 #undef PMARKD
-        _aligned_free(Tbuf);
-        _aligned_free(ytmp);
-        _aligned_free(relu_tmp);
-        _aligned_free(scores);
-        _aligned_free(probs);
+        BN_FREE(Tbuf);
+        BN_FREE(ytmp);
+        BN_FREE(relu_tmp);
+        BN_FREE(scores);
+        BN_FREE(probs);
     }
-    _aligned_free(xv);
+    BN_FREE(xv);
 }
 
-__declspec(dllexport) void bitnet_svc_batch_decode(
+BN_API void bitnet_svc_batch_decode(
     const BitnetLayer *layers, int n_layers, float *h, const int *pos, int B,
     const float *cos_tab, const float *sin_tab, float *const *kc, float *const *vc,
     float *x, float *xff, float *attn_out, int hidden, int inter, int n_heads, int n_kv,
@@ -500,7 +500,7 @@ __declspec(dllexport) void bitnet_svc_batch_decode(
                                  nthreads, do_lm_head, prof, 0);
 }
 
-__declspec(dllexport) void bitnet_svc_batch_decode_bf16(
+BN_API void bitnet_svc_batch_decode_bf16(
     const BitnetLayer *layers, int n_layers, float *h, const int *pos, int B,
     const float *cos_tab, const float *sin_tab, unsigned short *const *kc,
     unsigned short *const *vc, float *x, float *xff, float *attn_out, int hidden, int inter,
@@ -513,7 +513,7 @@ __declspec(dllexport) void bitnet_svc_batch_decode_bf16(
 }
 
 // A/B reference: always the 8-lane LUT (isolates the 4-lane speedup / bit-exact check).
-__declspec(dllexport) void bitnet_svc_batch_decode8(
+BN_API void bitnet_svc_batch_decode8(
     const BitnetLayer *layers, int n_layers, float *h, const int *pos, int B,
     const float *cos_tab, const float *sin_tab, float *const *kc, float *const *vc,
     float *x, float *xff, float *attn_out, int hidden, int inter, int n_heads, int n_kv,
@@ -525,7 +525,7 @@ __declspec(dllexport) void bitnet_svc_batch_decode8(
                                  nthreads, do_lm_head, prof, 1);
 }
 
-__declspec(dllexport) void bitnet_svc_batch_decode8_bf16(
+BN_API void bitnet_svc_batch_decode8_bf16(
     const BitnetLayer *layers, int n_layers, float *h, const int *pos, int B,
     const float *cos_tab, const float *sin_tab, unsigned short *const *kc,
     unsigned short *const *vc, float *x, float *xff, float *attn_out, int hidden, int inter,
@@ -556,15 +556,14 @@ static void attn_decode_serial_bf16(float *q, float *k, float *v, uint16_t *kcac
                           0, n_heads, n_heads / n_kv);
 }
 
-__declspec(dllexport) void bitnet_svc_decode_step_pool_bf16(
+BN_API void bitnet_svc_decode_step_pool_bf16(
     const BitnetLayer *layers, int n_layers, float *h, int pos,
     const float *cos, const float *sin, float *x, float *xff, float *attn_out,
     float *attn_scratch, int hidden, int inter, int n_heads, int n_kv, int head_dim, float eps,
     const float *final_norm, const unsigned short *W, int V, float *logits, int nthreads,
     int do_lm_head) {
-#ifdef _WIN32
     float scale = 1.0f / sqrtf((float)head_dim);
-    float *xb = (float *)_aligned_malloc((size_t)hidden * sizeof(float) + 64, 64);
+    float *xb = (float *)BN_ALLOC((size_t)hidden * sizeof(float) + 64);
     int nt = nthreads < 1 ? 1 : nthreads;
     if (!g_pool || g_pool->max_th < nt) bitnet_pool_init(nt);
     if (nt > BN_POOL_MAX) nt = BN_POOL_MAX;
@@ -602,11 +601,5 @@ __declspec(dllexport) void bitnet_svc_decode_step_pool_bf16(
         BnLmArg la; la.W = W; la.xb = xb; la.y = logits; la.K = hidden; la.V = V;
         bn_pool_run(bn_task_lm, &la, nt);
     }
-    _aligned_free(xb);
-#else
-    (void)layers; (void)n_layers; (void)h; (void)pos; (void)cos; (void)sin; (void)x; (void)xff;
-    (void)attn_out; (void)attn_scratch; (void)hidden; (void)inter; (void)n_heads; (void)n_kv;
-    (void)head_dim; (void)eps; (void)final_norm; (void)W; (void)V; (void)logits; (void)nthreads;
-    (void)do_lm_head;
-#endif
+    BN_FREE(xb);
 }
