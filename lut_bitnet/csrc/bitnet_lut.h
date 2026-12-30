@@ -1,8 +1,8 @@
 // 01_bitnet.h — round 9: round 8 engine + C/OpenMP prefill (causal GQA attention,
 // batched norms/ReLU^2, fused b8 prefill), batched decode (B<=8, vector LUT with
 // KV cache), row-parallel b8 LUT for small batches.
-// Build (MSYS2 UCRT64, GCC 15.2):
-//   gcc -O3 -march=native -funroll-loops -fopenmp -static-libgcc -shared -o 01_bitnet.dll 01_bitnet.c -lm -Wl,-Bstatic -lgomp -lwinpthread -Wl,-Bdynamic
+// Build (MSYS2 UCRT64, GCC 15.2) or Linux (GCC + OpenMP):
+//   python build.py   (Windows: build/bitnet_lut.dll, Linux: build/bitnet_lut.so)
 #ifndef BITNET_LUT_H
 #define BITNET_LUT_H
 // Round 10 runtime: extracted from research/free_lunch_round9/01_bitnet.h (API kept),
@@ -122,7 +122,7 @@ BN_API void bitnet_decode_step(const BitnetLayer *layers, int n_layers, float *h
                                               const float *final_norm, const unsigned short *W, int V,
                                               float *logits, int nthreads, int do_lm_head);
 
-// ---------------- round 9: persistent spin pool for decode LUT (Windows threads) ----------------
+// ---------------- round 9: persistent spin pool for decode LUT (Win32 threads / POSIX pthreads) ----------------
 // Same kernels as bitnet_decode_step, but LUT stages run on a persistent pool of
 // spinning workers (no OpenMP fork/join or wake-up latency per stage).
 BN_API int bitnet_pool_init(int max_threads);   // 0 ok, <0 error

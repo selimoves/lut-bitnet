@@ -107,6 +107,11 @@ class Tokenizer:
         except ImportError as e:
             raise ImportError('tokenizers is required for text prompts: pip install tokenizers') from e
         self._tk = HFTokenizer.from_file(path)
+        if not hasattr(self._tk, 'encode'):
+            import tokenizers
+            raise RuntimeError(
+                f'tokenizers {getattr(tokenizers, "__version__", "?")} has no Tokenizer.encode; '
+                'install tokenizers<1: pip install "tokenizers<1"')
         self.bos_token_id = BOS
         self.eos_token_id = EOS
 

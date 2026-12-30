@@ -1,0 +1,7 @@
+numpy>=1.24
+tokenizers<1
+pytest>=7
+# optional for benchmarking on WikiText-2:
+# pyarrow
+# optional for the slow fp32 reference test:
+# torch

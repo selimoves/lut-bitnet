@@ -1,20 +1,27 @@
-"""ctypes bindings for build/bitnet_lut.dll (csrc/bitnet_lut.c)."""
+"""ctypes bindings for build/bitnet_lut.dll (Windows) or build/bitnet_lut.so (Linux), from csrc/bitnet_lut.c."""
 import ctypes
 import os
+import sys
 
 import numpy as np
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_DLL = os.path.join(_HERE, '..', 'build', 'bitnet_lut.dll')
+_LIB_NAME = 'bitnet_lut.dll' if sys.platform == 'win32' else 'bitnet_lut.so'
+DEFAULT_DLL = os.path.join(_HERE, '..', 'build', _LIB_NAME)
 
 
 def find_dll(path=None):
     cand = path or os.environ.get('LUT_BITNET_DLL') or DEFAULT_DLL
     cand = os.path.abspath(cand)
     if not os.path.exists(cand):
+        if sys.platform == 'win32':
+            hint = ('Install MSYS2 UCRT64 GCC, then run: python build.py  (from the repo root), '
+                    'or set LUT_BITNET_DLL.')
+        else:
+            hint = ('Install gcc (e.g. sudo apt-get install -y gcc), then run: python build.py  '
+                    '(from the repo root), or set LUT_BITNET_DLL.')
         raise FileNotFoundError(
-            f'BitNet LUT core not found: {cand}\n'
-            f'Build it first: python build.py  (run from 03_runtime/), or set LUT_BITNET_DLL.')
+            f'BitNet LUT core not found: {cand}\nBuild it first: {hint}')
     return cand
 
 

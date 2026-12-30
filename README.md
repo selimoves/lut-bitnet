@@ -22,14 +22,17 @@
 
 ## Требования
 
-- **ОС:** Windows 10/11 (проверено). Код использует Win32-потоки и `_aligned_malloc`; для Linux нужен порт (`build.py` пока выдаёт понятную ошибку).
-- **Компилятор:** GCC (MSYS2 UCRT64, проверено 15.2) или `CC=...`; x86-64 с AVX2/FMA.
-- **Python:** 3.10+, `numpy`; `tokenizers` (для текстовых промптов), `pyarrow` (опционально, WikiText-2 для бенчмарка), `torch` (только для медленного эталонного теста).
+- **ОС:** Windows 10/11 (MSYS2 UCRT64 GCC, `.dll`) и Linux x86-64 (GCC + OpenMP, `.so`); проверено в Windows и в Ubuntu 24.04 (Docker/CI). Сервисный слой `service/` пока Windows-only (Win32-потоки/`__declspec`).
+- **Компилятор:** GCC (MSYS2 UCRT64 15.2 или системный gcc) или `CC=...`; x86-64 с AVX2/FMA.
+- **Python:** 3.10+, `numpy`; `tokenizers<1` (для текстовых промптов; на `tokenizers>=1.0` API `Tokenizer.encode` изменился — рантайм выдаст понятную ошибку), `pyarrow` (опционально, WikiText-2 для бенчмарка), `torch` (только для медленного эталонного теста).
 - **Железо:** 16 ГБ RAM; 6–12 потоков; GPU не требуется.
 
 ## Быстрый старт
 
 ```bat
+:: 0. зависимости (Linux: python3 -m pip install --break-system-packages -r requirements.txt)
+python -m pip install "numpy" "tokenizers<1" pytest
+
 :: 1. веса и токенизатор (~1.2 ГБ, в models/_cache/bitnet-2b4t, не коммитятся)
 python scripts\download_model.py
 
@@ -129,7 +132,7 @@ lut-bitnet/
 
 ## Ограничения
 
-- Windows-only (Win32-потоки/`_aligned_malloc`); Linux/ARM/GPU-порты не сделаны.
+- Ядро: Windows и Linux x86-64 (Linux проверен в Ubuntu 24.04: сборка `.so`, kernel-тест и полный `pytest tests` с весами — 6 passed, 1 skipped); ARM/GPU-порты и Linux-порт `service/` не сделаны.
 - Только архитектура BitNet-2B4T и формат весов HF safetensors (U8 packed ternary + BF16 scale); другие модели не поддерживаются.
 - «Точность» — относительно fp32-эталона на тех же деквантованных весах, а не относительно оригинального BF16-инференса HF.
 - Скорость измерена на Ryzen 5 5500U (6C/12T, AVX2/FMA, без AVX-512/VNNI); на другом железе и под фоновой нагрузкой числа меняются. Дефолт — 6 потоков: 12 спин-потоков под сильным фоном дают хвосты.

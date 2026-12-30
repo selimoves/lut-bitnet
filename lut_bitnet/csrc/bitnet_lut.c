@@ -11,7 +11,6 @@
 // 1->+x, 2->-x; exact integer arithmetic in float tables for small ints).
 #include "bitnet_lut.h"
 #include <immintrin.h>
-#include <malloc.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,13 +18,27 @@
 #include <math.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <malloc.h>
+#define BN_ALLOC(n) _aligned_malloc((n), 64)
+#define BN_FREE(p) _aligned_free(p)
+#else
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
+#include <stdatomic.h>
+static void *bn_aligned_alloc(size_t n) {
+    void *p = NULL;
+    return posix_memalign(&p, 64, n ? n : 64) == 0 ? p : NULL;
+}
+#define BN_ALLOC(n) bn_aligned_alloc(n)
+#define BN_FREE(p) free(p)
 #endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
 static void *xalloc(size_t bytes) {
-    void *p = _aligned_malloc(bytes ? bytes : 64, 64);
+    void *p = BN_ALLOC(bytes ? bytes : 64);
     if (!p) { fprintf(stderr, "alloc failed: %zu\n", bytes); exit(1); }
     return p;
 }
@@ -260,13 +273,13 @@ void lut_group_free(void *h) {
     LutGroup *g = (LutGroup *)h;
     if (!g) return;
     for (int m = 0; m < g->M; m++) {
-        if (g->codes[m]) _aligned_free(g->codes[m]);
-        if (g->yout[m]) _aligned_free(g->yout[m]);
-        if (g->ytmp[m]) _aligned_free(g->ytmp[m]);
+        if (g->codes[m]) BN_FREE(g->codes[m]);
+        if (g->yout[m]) BN_FREE(g->yout[m]);
+        if (g->ytmp[m]) BN_FREE(g->ytmp[m]);
     }
-    if (g->xbuf) _aligned_free(g->xbuf);
-    if (g->Tbuf) _aligned_free(g->Tbuf);
-    _aligned_free(g);
+    if (g->xbuf) BN_FREE(g->xbuf);
+    if (g->Tbuf) BN_FREE(g->Tbuf);
+    BN_FREE(g);
 }
 
 int lut_group_rows(void *h, int m) {
@@ -308,7 +321,7 @@ void lut_group_reserve(void *h, int S) {
     LutGroup *g = (LutGroup *)h;
     if (!g || S <= g->s_cap) return;
     for (int m = 0; m < g->M; m++) {
-        _aligned_free(g->yout[m]);
+        BN_FREE(g->yout[m]);
         g->yout[m] = (float *)xalloc((size_t)g->rows[m] * S * sizeof(float) + 64);
     }
     g->s_cap = S;
@@ -506,10 +519,10 @@ void lut_group_fwd_b1_mt(void *h, const float *x, const float *scales, int nthre
         tid = omp_get_thread_num();
         nth = omp_get_num_threads();
 #endif
-        float *Tbuf = (float *)_aligned_malloc((size_t)8 * 243 * sizeof(float) + 64, 64);
+        float *Tbuf = (float *)BN_ALLOC((size_t)8 * 243 * sizeof(float) + 64);
         lut_b1_range(g, tid, nth, Tbuf);
         lut_b1_scale(g, scales, tid, nth);
-        _aligned_free(Tbuf);
+        BN_FREE(Tbuf);
     }
 }
 
@@ -556,10 +569,10 @@ void lut_group_fwd_b8_mt(void *h, const float *x, int S, const float *scales, in
 #pragma omp parallel num_threads(nt) if (nt > 1)
     {
         B8Scratch sc;
-        sc.xv = (float *)_aligned_malloc(xneed * sizeof(float) + 64, 64);
-        sc.Tbuf = (float *)_aligned_malloc(tneed * sizeof(float) + 64, 64);
+        sc.xv = (float *)BN_ALLOC(xneed * sizeof(float) + 64);
+        sc.Tbuf = (float *)BN_ALLOC(tneed * sizeof(float) + 64);
         for (int m = 0; m < g->M; m++)
-            sc.ytmp[m] = (float *)_aligned_malloc((size_t)g->rows[m] * 8 * sizeof(float) + 64, 64);
+            sc.ytmp[m] = (float *)BN_ALLOC((size_t)g->rows[m] * 8 * sizeof(float) + 64);
 #pragma omp for schedule(dynamic, 1)
         for (int c = 0; c < nchunks; c++) {
             int s0 = c * 8;
@@ -576,9 +589,9 @@ void lut_group_fwd_b8_mt(void *h, const float *x, int S, const float *scales, in
                 }
             }
         }
-        _aligned_free(sc.xv);
-        _aligned_free(sc.Tbuf);
-        for (int m = 0; m < g->M; m++) _aligned_free(sc.ytmp[m]);
+        BN_FREE(sc.xv);
+        BN_FREE(sc.Tbuf);
+        for (int m = 0; m < g->M; m++) BN_FREE(sc.ytmp[m]);
     }
 }
 
@@ -734,8 +747,8 @@ void lut_group_fwd_b8_rows_mt(void *h, const float *x, int S, const float *scale
         tid = omp_get_thread_num();
         nth = omp_get_num_threads();
 #endif
-        float *Tbuf = (float *)_aligned_malloc((size_t)4 * 81 * 8 * sizeof(float) + 64, 64);
-        float *ytmp = (float *)_aligned_malloc((size_t)total * 8 * sizeof(float) + 64, 64);
+        float *Tbuf = (float *)BN_ALLOC((size_t)4 * 81 * 8 * sizeof(float) + 64);
+        float *ytmp = (float *)BN_ALLOC((size_t)total * 8 * sizeof(float) + 64);
         int r0, r1;
         split_range(total, tid, nth, &r0, &r1);
         for (int c = 0; c < nchunks; c++) {
@@ -757,10 +770,10 @@ void lut_group_fwd_b8_rows_mt(void *h, const float *x, int S, const float *scale
             if (r0 < r1) b8_chunk_rows(g, xv, nb, s0, r0, r1, Tbuf, ytmp, scales);
 #pragma omp barrier
         }
-        _aligned_free(Tbuf);
-        _aligned_free(ytmp);
+        BN_FREE(Tbuf);
+        BN_FREE(ytmp);
     }
-    _aligned_free(xv);
+    BN_FREE(xv);
 }
 
 // =====================================================================
@@ -949,21 +962,21 @@ void relu2_subnorm_rows_f32(const float *gate, const float *up, const float *w, 
                             int out_stride, int nthreads) {
     int nt = clamp_threads(nthreads);
     if (nt <= 1 || S < 2) {
-        float *tmp = (float *)_aligned_malloc((size_t)n_act * sizeof(float) + 64, 64);
+        float *tmp = (float *)BN_ALLOC((size_t)n_act * sizeof(float) + 64);
         for (int s = 0; s < S; s++)
             relu2_subnorm_row_packed(gate + (size_t)s * n_act, up + (size_t)s * n_act, w, jk,
                                      n_act, n_out, denom, eps, out + (size_t)s * out_stride, tmp);
-        _aligned_free(tmp);
+        BN_FREE(tmp);
         return;
     }
 #pragma omp parallel num_threads(nt)
     {
-        float *tmp = (float *)_aligned_malloc((size_t)n_act * sizeof(float) + 64, 64);
+        float *tmp = (float *)BN_ALLOC((size_t)n_act * sizeof(float) + 64);
 #pragma omp for schedule(static)
         for (int s = 0; s < S; s++)
             relu2_subnorm_row_packed(gate + (size_t)s * n_act, up + (size_t)s * n_act, w, jk,
                                      n_act, n_out, denom, eps, out + (size_t)s * out_stride, tmp);
-        _aligned_free(tmp);
+        BN_FREE(tmp);
     }
 }
 
@@ -1087,8 +1100,8 @@ void rope_attn_decode_f32(float *q, float *k, float *v, float *kcache, float *vc
         attn_heads_range(q, kcache, vcache, L, n_kv, hd, scale, out,
                          scores + (size_t)tid * L, probs + (size_t)tid * L, h0, h1, gqa);
     }
-    _aligned_free(scores);
-    _aligned_free(probs);
+    BN_FREE(scores);
+    BN_FREE(probs);
 }
 
 // =====================================================================
@@ -1132,8 +1145,8 @@ void rope_attn_decode_batch_f32(float *q, float *k, float *v, float *kcache, flo
                              out + (size_t)b * n_heads * hd, sc, pr, h, h + 1, gqa);
         }
     }
-    _aligned_free(scores);
-    _aligned_free(probs);
+    BN_FREE(scores);
+    BN_FREE(probs);
 }
 
 static void rope_rows_inplace(float *q, float *k, int S, const float *ct, const float *st,
@@ -1214,7 +1227,7 @@ void rope_attn_prefill_f32(float *q, float *k, float *v, float *out, int S, cons
             attn_prefill_task(q, k, v, out, s, h, n_heads, n_kv, hd, scale, sc);
         }
     }
-    _aligned_free(sc_all);
+    BN_FREE(sc_all);
 }
 
 // =====================================================================
@@ -1252,7 +1265,7 @@ static void bf16_gemv_rows(const uint16_t *W, const float *xb, float *y, int K, 
 }
 
 void bf16_gemv_f32(const unsigned short *W, const float *x, float *y, int V, int K, int nthreads) {
-    float *xb = (float *)_aligned_malloc((size_t)K * sizeof(float) + 64, 64);
+    float *xb = (float *)BN_ALLOC((size_t)K * sizeof(float) + 64);
     round_bf16_row(x, xb, K);
     int nt = clamp_threads(nthreads);
 #pragma omp parallel num_threads(nt) if (nt > 1)
@@ -1266,13 +1279,13 @@ void bf16_gemv_f32(const unsigned short *W, const float *x, float *y, int V, int
         split_range(V, tid, nth, &i0, &i1);
         bf16_gemv_rows(W, xb, y, K, i0, i1);
     }
-    _aligned_free(xb);
+    BN_FREE(xb);
 }
 
 void bf16_gemm_f32(const unsigned short *W, const float *X, float *Y, int S, int V, int K, int nthreads) {
     // Pad to a multiple of 8 rows with zeros so the 8-accumulator inner kernel is branchless.
     int Sp = (S + 7) & ~7;
-    float *xb = (float *)_aligned_malloc((size_t)Sp * K * sizeof(float) + 64, 64);
+    float *xb = (float *)BN_ALLOC((size_t)Sp * K * sizeof(float) + 64);
     round_bf16_row(X, xb, S * K);
     memset(xb + (size_t)S * K, 0, (size_t)(Sp - S) * K * sizeof(float));
     int nt = clamp_threads(nthreads);
@@ -1314,7 +1327,7 @@ void bf16_gemm_f32(const unsigned short *W, const float *X, float *Y, int S, int
             for (int t = 0; t < nb; t++) Y[(size_t)(s0 + t) * V + i] = acc[t];
         }
     }
-    _aligned_free(xb);
+    BN_FREE(xb);
 }
 
 // =====================================================================
@@ -1331,7 +1344,7 @@ void bitnet_decode_step(const BitnetLayer *layers, int n_layers, float *h, int p
                         int nthreads, int do_lm_head) {
     int nt = clamp_threads(nthreads);
     float scale = 1.0f / sqrtf((float)head_dim);
-    float *xb = (float *)_aligned_malloc((size_t)hidden * sizeof(float) + 64, 64);
+    float *xb = (float *)BN_ALLOC((size_t)hidden * sizeof(float) + 64);
 #pragma omp parallel num_threads(nt) if (nt > 1)
     {
         int tid = 0, nth = 1;
@@ -1339,7 +1352,7 @@ void bitnet_decode_step(const BitnetLayer *layers, int n_layers, float *h, int p
         tid = omp_get_thread_num();
         nth = omp_get_num_threads();
 #endif
-        float *Tbuf = (float *)_aligned_malloc((size_t)8 * 243 * sizeof(float) + 64, 64);
+        float *Tbuf = (float *)BN_ALLOC((size_t)8 * 243 * sizeof(float) + 64);
         for (int li = 0; li < n_layers; li++) {
             const BitnetLayer *ly = &layers[li];
             LutGroup *qkv = (LutGroup *)ly->qkv_h;
@@ -1397,9 +1410,9 @@ void bitnet_decode_step(const BitnetLayer *layers, int n_layers, float *h, int p
             split_range(V, tid, nth, &i0, &i1);
             bf16_gemv_rows(W, xb, logits, hidden, i0, i1);
         }
-        _aligned_free(Tbuf);
+        BN_FREE(Tbuf);
     }
-    _aligned_free(xb);
+    BN_FREE(xb);
 }
 
 // =====================================================================
@@ -1482,10 +1495,10 @@ void bitnet_prefill_step(const BitnetLayer *layers, int n_layers, float *h, int 
         nth = omp_get_num_threads();
 #endif
         (void)nt;
-        float *Tbuf = (float *)_aligned_malloc((size_t)4 * 81 * 8 * sizeof(float) + 64, 64);
-        float *ytmp = (float *)_aligned_malloc((size_t)max_rows * 8 * sizeof(float) + 64, 64);
-        float *relu_tmp = (float *)_aligned_malloc((size_t)inter * sizeof(float) + 64, 64);
-        float *sc = (float *)_aligned_malloc((size_t)S * sizeof(float) + 64, 64);
+        float *Tbuf = (float *)BN_ALLOC((size_t)4 * 81 * 8 * sizeof(float) + 64);
+        float *ytmp = (float *)BN_ALLOC((size_t)max_rows * 8 * sizeof(float) + 64);
+        float *relu_tmp = (float *)BN_ALLOC((size_t)inter * sizeof(float) + 64);
+        float *sc = (float *)BN_ALLOC((size_t)S * sizeof(float) + 64);
         double tp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, tnow = 0.0;
 #ifdef _OPENMP
         double tprev = prof ? omp_get_wtime() : 0.0;
@@ -1560,13 +1573,13 @@ void bitnet_prefill_step(const BitnetLayer *layers, int n_layers, float *h, int 
         }
         if (prof && tid == 0) for (int i = 0; i < 8; i++) prof[i] = tp[i];
 #undef PMARK
-        _aligned_free(Tbuf);
-        _aligned_free(ytmp);
-        _aligned_free(relu_tmp);
-        _aligned_free(sc);
+        BN_FREE(Tbuf);
+        BN_FREE(ytmp);
+        BN_FREE(relu_tmp);
+        BN_FREE(sc);
     }
-    _aligned_free(xv);
-    _aligned_free(xb);
+    BN_FREE(xv);
+    BN_FREE(xb);
 }
 
 // =====================================================================
@@ -1638,11 +1651,11 @@ void bitnet_batch_decode_step(const BitnetLayer *layers, int n_layers, float *h,
         nth = omp_get_num_threads();
 #endif
         (void)nt;
-        float *Tbuf = (float *)_aligned_malloc((size_t)4 * 81 * 8 * sizeof(float) + 64, 64);
-        float *ytmp = (float *)_aligned_malloc((size_t)max_rows * 8 * sizeof(float) + 64, 64);
-        float *relu_tmp = (float *)_aligned_malloc((size_t)inter * sizeof(float) + 64, 64);
-        float *scores = (float *)_aligned_malloc((size_t)L * sizeof(float) + 64, 64);
-        float *probs = (float *)_aligned_malloc((size_t)L * sizeof(float) + 64, 64);
+        float *Tbuf = (float *)BN_ALLOC((size_t)4 * 81 * 8 * sizeof(float) + 64);
+        float *ytmp = (float *)BN_ALLOC((size_t)max_rows * 8 * sizeof(float) + 64);
+        float *relu_tmp = (float *)BN_ALLOC((size_t)inter * sizeof(float) + 64);
+        float *scores = (float *)BN_ALLOC((size_t)L * sizeof(float) + 64);
+        float *probs = (float *)BN_ALLOC((size_t)L * sizeof(float) + 64);
         int r0, r1;
         split_range(max_rows, tid, nth, &r0, &r1);  // placeholder, recomputed per group
         double tp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, tnow = 0.0;
@@ -1819,13 +1832,13 @@ void bitnet_batch_decode_step(const BitnetLayer *layers, int n_layers, float *h,
         }
         if (prof && tid == 0) for (int i = 0; i < 8; i++) prof[i] = tp[i];
 #undef PMARKB
-        _aligned_free(Tbuf);
-        _aligned_free(ytmp);
-        _aligned_free(relu_tmp);
-        _aligned_free(scores);
-        _aligned_free(probs);
+        BN_FREE(Tbuf);
+        BN_FREE(ytmp);
+        BN_FREE(relu_tmp);
+        BN_FREE(scores);
+        BN_FREE(probs);
     }
-    _aligned_free(xv);
+    BN_FREE(xv);
 }
 
 // =====================================================================
@@ -1839,9 +1852,16 @@ typedef struct { BnPool *pl; int tid; } BnWorkerArg;
 struct BnPool {
     int max_th, active;
     BnTaskFn fn; void *arg;
+#ifdef _WIN32
     volatile LONG gen, done, stop;
     volatile LONG bar_count, bar_gen;   // round 10: reusable spin barrier inside a task
     void *th[BN_POOL_MAX];
+#else
+    _Atomic int gen, done, stop;
+    _Atomic int bar_count, bar_gen;
+    pthread_t th[BN_POOL_MAX];
+    int created;                        // workers actually spawned (for shutdown/cleanup)
+#endif
     BnWorkerArg wa[BN_POOL_MAX];
     float *Tbuf[BN_POOL_MAX];
 };
@@ -1871,12 +1891,50 @@ static DWORD WINAPI bn_worker(LPVOID p) {
         }
     }
 }
+#else
+static void *bn_worker_posix(void *p) {
+    BnWorkerArg *wa = (BnWorkerArg *)p;
+    BnPool *pl = wa->pl;
+    int tid = wa->tid;
+    int seen = 0;
+    for (;;) {
+        int g;
+        int spins = 0;
+        while ((g = atomic_load_explicit(&pl->gen, memory_order_acquire)) == seen) {
+            if (atomic_load_explicit(&pl->stop, memory_order_acquire)) return NULL;
+            // Same backoff as Win32: pause, yield, then a short 1 ms sleep when idle.
+            if (++spins < 20000) _mm_pause();
+            else if (spins < 200000) sched_yield();
+            else { struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL); }
+        }
+        seen = g;
+        if (atomic_load_explicit(&pl->stop, memory_order_acquire)) return NULL;
+        if (tid < pl->active) {
+            pl->fn(pl->arg, tid, pl->active);
+            atomic_fetch_add_explicit(&pl->done, 1, memory_order_acq_rel);
+        }
+    }
+}
 #endif
 
-int bitnet_pool_init(int max_threads) {
-#ifndef _WIN32
-    (void)max_threads; return -1;
+// Stop and join workers, free per-thread scratch and the pool struct (pl not in g_pool).
+static void bn_pool_destroy(BnPool *pl) {
+#ifdef _WIN32
+    pl->stop = 1;
+    MemoryBarrier();
+    InterlockedIncrement(&pl->gen);
+    if (pl->max_th > 1) WaitForMultipleObjects((DWORD)(pl->max_th - 1), pl->th + 1, TRUE, 5000);
+    for (int i = 1; i < pl->max_th; i++) if (pl->th[i]) CloseHandle(pl->th[i]);
 #else
+    atomic_store_explicit(&pl->stop, 1, memory_order_release);
+    atomic_fetch_add_explicit(&pl->gen, 1, memory_order_release);
+    for (int i = 0; i < pl->created; i++) pthread_join(pl->th[i + 1], NULL);
+#endif
+    for (int i = 0; i < BN_POOL_MAX; i++) if (pl->Tbuf[i]) BN_FREE(pl->Tbuf[i]);
+    free(pl);
+}
+
+int bitnet_pool_init(int max_threads) {
     if (max_threads < 1) max_threads = 1;
     if (max_threads > BN_POOL_MAX) max_threads = BN_POOL_MAX;
     if (g_pool) {
@@ -1885,34 +1943,44 @@ int bitnet_pool_init(int max_threads) {
     }
     BnPool *pl = (BnPool *)calloc(1, sizeof(BnPool));
     if (!pl) return -2;
+#ifndef _WIN32
+    atomic_init(&pl->gen, 0);
+    atomic_init(&pl->done, 0);
+    atomic_init(&pl->stop, 0);
+    atomic_init(&pl->bar_count, 0);
+    atomic_init(&pl->bar_gen, 0);
+#endif
     pl->max_th = max_threads; pl->active = 1;
     for (int i = 0; i < max_threads; i++) {
-        pl->Tbuf[i] = (float *)_aligned_malloc((size_t)BN_TBUF_FLOATS * sizeof(float) + 64, 64);
-        if (!pl->Tbuf[i]) { bitnet_pool_free(); return -3; }
+        pl->Tbuf[i] = (float *)BN_ALLOC((size_t)BN_TBUF_FLOATS * sizeof(float) + 64);
+        if (!pl->Tbuf[i]) {
+            pl->max_th = 1;  // no workers started yet
+            bn_pool_destroy(pl);
+            return -3;
+        }
     }
     for (int i = 1; i < max_threads; i++) {
         pl->wa[i].pl = pl; pl->wa[i].tid = i;
+#ifdef _WIN32
         pl->th[i] = CreateThread(NULL, 0, bn_worker, &pl->wa[i], 0, NULL);
-        if (!pl->th[i]) { pl->max_th = i; bitnet_pool_free(); return -4; }
+        if (!pl->th[i]) { pl->max_th = i; bn_pool_destroy(pl); return -4; }
+#else
+        if (pthread_create(&pl->th[i], NULL, bn_worker_posix, &pl->wa[i]) != 0) {
+            bn_pool_destroy(pl);
+            return -4;
+        }
+        pl->created = i;
+#endif
     }
     g_pool = pl;
     return 0;
-#endif
 }
 
 void bitnet_pool_free(void) {
     BnPool *pl = g_pool;
     if (!pl) return;
     g_pool = NULL;
-#ifdef _WIN32
-    pl->stop = 1;
-    MemoryBarrier();
-    InterlockedIncrement(&pl->gen);
-    if (pl->max_th > 1) WaitForMultipleObjects((DWORD)(pl->max_th - 1), pl->th + 1, TRUE, 5000);
-    for (int i = 1; i < pl->max_th; i++) if (pl->th[i]) CloseHandle(pl->th[i]);
-#endif
-    for (int i = 0; i < BN_POOL_MAX; i++) if (pl->Tbuf[i]) _aligned_free(pl->Tbuf[i]);
-    free(pl);
+    bn_pool_destroy(pl);
 }
 
 static void bn_pool_run(BnTaskFn fn, void *arg, int nt) {
@@ -1921,6 +1989,7 @@ static void bn_pool_run(BnTaskFn fn, void *arg, int nt) {
     if (nt > pl->max_th) nt = pl->max_th;
     pl->fn = fn; pl->arg = arg;
     pl->active = nt;
+#ifdef _WIN32
     pl->done = 0;
     pl->bar_count = 0;
     MemoryBarrier();
@@ -1930,12 +1999,23 @@ static void bn_pool_run(BnTaskFn fn, void *arg, int nt) {
     while (InterlockedCompareExchange(&pl->done, 0, 0) < nt - 1) {
         if (++spins < 20000) _mm_pause(); else SwitchToThread();
     }
+#else
+    atomic_store_explicit(&pl->done, 0, memory_order_relaxed);
+    atomic_store_explicit(&pl->bar_count, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&pl->gen, 1, memory_order_release);
+    fn(arg, 0, nt);
+    int spins = 0;
+    while (atomic_load_explicit(&pl->done, memory_order_acquire) < nt - 1) {
+        if (++spins < 20000) _mm_pause(); else sched_yield();
+    }
+#endif
 }
 
 // Sense-reversing spin barrier for nth participants (main thread is tid 0).
 static inline void bn_pool_barrier(BnPool *pl, int tid, int nth) {
     (void)tid;
     if (!pl || nth <= 1) return;
+#ifdef _WIN32
     LONG g = pl->bar_gen;
     if (InterlockedIncrement(&pl->bar_count) == nth) {
         pl->bar_count = 0;
@@ -1947,6 +2027,18 @@ static inline void bn_pool_barrier(BnPool *pl, int tid, int nth) {
             if (++spins < 20000) _mm_pause(); else SwitchToThread();
         }
     }
+#else
+    int g = atomic_load_explicit(&pl->bar_gen, memory_order_acquire);
+    if (atomic_fetch_add_explicit(&pl->bar_count, 1, memory_order_acq_rel) == nth - 1) {
+        atomic_store_explicit(&pl->bar_count, 0, memory_order_relaxed);
+        atomic_fetch_add_explicit(&pl->bar_gen, 1, memory_order_release);
+    } else {
+        int spins = 0;
+        while (atomic_load_explicit(&pl->bar_gen, memory_order_acquire) == g) {
+            if (++spins < 20000) _mm_pause(); else sched_yield();
+        }
+    }
+#endif
 }
 
 typedef struct { const LutGroup *g; const float *scales; } BnLutArg;
@@ -1955,20 +2047,20 @@ static void bn_task_lut_base(void *a, int tid, int nth) {
     BnLutArg *t = (BnLutArg *)a;
     BnPool *pl = g_pool;
     float *Tbuf = pl ? pl->Tbuf[tid] : NULL;
-    if (!Tbuf) { Tbuf = (float *)_aligned_malloc((size_t)BN_TBUF_FLOATS * sizeof(float) + 64, 64); }
+    if (!Tbuf) { Tbuf = (float *)BN_ALLOC((size_t)BN_TBUF_FLOATS * sizeof(float) + 64); }
     lut_b1_range(t->g, tid, nth, Tbuf);
     if (t->scales) lut_b1_scale((LutGroup *)t->g, t->scales, tid, nth);
-    if (!pl) _aligned_free(Tbuf);
+    if (!pl) BN_FREE(Tbuf);
 }
 // Round-10 unrolled kernel task (bit-exact with the base kernel).
 static void bn_task_lut_unroll(void *a, int tid, int nth) {
     BnLutArg *t = (BnLutArg *)a;
     BnPool *pl = g_pool;
     float *Tbuf = pl ? pl->Tbuf[tid] : NULL;
-    if (!Tbuf) { Tbuf = (float *)_aligned_malloc((size_t)BN_TBUF_FLOATS * sizeof(float) + 64, 64); }
+    if (!Tbuf) { Tbuf = (float *)BN_ALLOC((size_t)BN_TBUF_FLOATS * sizeof(float) + 64); }
     lut_b1_range_unroll(t->g, tid, nth, Tbuf);
     if (t->scales) lut_b1_scale((LutGroup *)t->g, t->scales, tid, nth);
-    if (!pl) _aligned_free(Tbuf);
+    if (!pl) BN_FREE(Tbuf);
 }
 typedef struct { const uint16_t *W; const float *xb; float *y; int K, V; } BnLmArg;
 static void bn_task_lm(void *a, int tid, int nth) {
@@ -1984,9 +2076,8 @@ static void bitnet_decode_step_pool_impl(const BitnetLayer *layers, int n_layers
                                          int n_heads, int n_kv, int head_dim, float eps,
                                          const float *final_norm, const unsigned short *W, int V,
                                          float *logits, int nthreads, int do_lm_head, int use_unroll) {
-#ifdef _WIN32
     float scale = 1.0f / sqrtf((float)head_dim);
-    float *xb = (float *)_aligned_malloc((size_t)hidden * sizeof(float) + 64, 64);
+    float *xb = (float *)BN_ALLOC((size_t)hidden * sizeof(float) + 64);
     int nt = nthreads < 1 ? 1 : nthreads;
     if (!g_pool || g_pool->max_th < nt) bitnet_pool_init(nt);
     if (nt > BN_POOL_MAX) nt = BN_POOL_MAX;
@@ -2024,13 +2115,7 @@ static void bitnet_decode_step_pool_impl(const BitnetLayer *layers, int n_layers
         BnLmArg la; la.W = W; la.xb = xb; la.y = logits; la.K = hidden; la.V = V;
         bn_pool_run(bn_task_lm, &la, nt);
     }
-    _aligned_free(xb);
-#else
-    (void)layers; (void)n_layers; (void)h; (void)pos; (void)cos; (void)sin; (void)x; (void)xff;
-    (void)attn_out; (void)attn_scratch; (void)hidden; (void)inter; (void)n_heads; (void)n_kv;
-    (void)head_dim; (void)eps; (void)final_norm; (void)W; (void)V; (void)logits; (void)nthreads;
-    (void)do_lm_head; (void)use_unroll;
-#endif
+    BN_FREE(xb);
 }
 
 // Round-10 default: pool + 4-row unrolled LUT kernel.
@@ -2074,17 +2159,17 @@ static void bn_batch_task(void *a, int tid, int nth) {
     BnBatchArg *t = (BnBatchArg *)a;
     BnPool *pl = g_pool;
     float *Tbuf = pl ? pl->Tbuf[tid] : NULL;
-    if (!Tbuf) Tbuf = (float *)_aligned_malloc((size_t)BN_TBUF_FLOATS * sizeof(float) + 64, 64);
+    if (!Tbuf) Tbuf = (float *)BN_ALLOC((size_t)BN_TBUF_FLOATS * sizeof(float) + 64);
     int lanes = t->lanes, B = t->B, hidden = t->hidden, inter = t->inter;
     int n_heads = t->n_heads, n_kv = t->n_kv, head_dim = t->head_dim;
     float eps = t->eps, scale = 1.0f / sqrtf((float)head_dim);
     int L = t->pos + 1, tasks_attn = B * n_heads;
     int gqa = n_heads / n_kv;
     size_t kvstride = (size_t)n_kv * head_dim;
-    float *ytmp = (float *)_aligned_malloc((size_t)t->max_rows * lanes * sizeof(float) + 64, 64);
-    float *relu_tmp = (float *)_aligned_malloc((size_t)inter * sizeof(float) + 64, 64);
-    float *scores = (float *)_aligned_malloc((size_t)L * sizeof(float) + 64, 64);
-    float *probs = (float *)_aligned_malloc((size_t)L * sizeof(float) + 64, 64);
+    float *ytmp = (float *)BN_ALLOC((size_t)t->max_rows * lanes * sizeof(float) + 64);
+    float *relu_tmp = (float *)BN_ALLOC((size_t)inter * sizeof(float) + 64);
+    float *scores = (float *)BN_ALLOC((size_t)L * sizeof(float) + 64);
+    float *probs = (float *)BN_ALLOC((size_t)L * sizeof(float) + 64);
     double tp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
 #ifdef _OPENMP
     double tprev = (t->prof && tid == 0) ? omp_get_wtime() : 0.0;
@@ -2198,11 +2283,11 @@ static void bn_batch_task(void *a, int tid, int nth) {
 #undef PB_MARK
 #undef PB_BAR
 #undef PB_LUT
-    _aligned_free(ytmp);
-    _aligned_free(relu_tmp);
-    _aligned_free(scores);
-    _aligned_free(probs);
-    if (!pl) _aligned_free(Tbuf);
+    BN_FREE(ytmp);
+    BN_FREE(relu_tmp);
+    BN_FREE(scores);
+    BN_FREE(probs);
+    if (!pl) BN_FREE(Tbuf);
 }
 
 static void bitnet_batch_decode_step_pool_impl(const BitnetLayer *layers, int n_layers, float *h,
@@ -2213,7 +2298,6 @@ static void bitnet_batch_decode_step_pool_impl(const BitnetLayer *layers, int n_
                                               const float *final_norm, const unsigned short *W, int V,
                                               float *logits, int nthreads, int do_lm_head,
                                               double *prof, int force8) {
-#ifdef _WIN32
     if (B < 1) return;
     if (B > 8) B = 8;
     int nt = clamp_threads(nthreads);
@@ -2242,13 +2326,7 @@ static void bitnet_batch_decode_step_pool_impl(const BitnetLayer *layers, int n_
     a.eps = eps; a.final_norm = final_norm; a.W = W; a.V = V; a.logits = logits;
     a.do_lm_head = do_lm_head; a.prof = prof; a.xv = xv; a.max_rows = max_rows; a.lanes = lanes;
     bn_pool_run(bn_batch_task, &a, nt);
-    _aligned_free(xv);
-#else
-    (void)layers; (void)n_layers; (void)h; (void)pos; (void)max_len; (void)B; (void)cos; (void)sin;
-    (void)x; (void)xff; (void)attn_out; (void)hidden; (void)inter; (void)n_heads; (void)n_kv;
-    (void)head_dim; (void)eps; (void)final_norm; (void)W; (void)V; (void)logits; (void)nthreads;
-    (void)do_lm_head; (void)prof; (void)force8;
-#endif
+    BN_FREE(xv);
 }
 
 // Round-10 default: B<=4 uses the 4-lane LUT, B=5..8 the 8-lane LUT.

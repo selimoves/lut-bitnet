@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build the BitNet LUT C core (lut_bitnet/csrc/bitnet_lut.c) into build/bitnet_lut.dll.
+"""Build the BitNet LUT C core (lut_bitnet/csrc/bitnet_lut.c) into build/bitnet_lut.{dll,so}.
 
-Windows + MSYS2 UCRT64 GCC is the tested toolchain. libgomp and winpthread are linked
-statically so the DLL has no MinGW runtime dependencies beyond the UCRT.
+Windows + MSYS2 UCRT64 GCC and Linux + GCC (OpenMP) are supported. On Windows libgomp and
+winpthread are linked statically so the DLL has no MinGW runtime dependencies beyond the UCRT.
 """
 import os
 import shutil
@@ -13,10 +13,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, 'lut_bitnet', 'csrc', 'bitnet_lut.c')
 INC = os.path.join(HERE, 'lut_bitnet', 'csrc')
 OUT_DIR = os.path.join(HERE, 'build')
-OUT = os.path.join(OUT_DIR, 'bitnet_lut.dll')
 
-CFLAGS = ['-O3', '-march=native', '-funroll-loops', '-fopenmp', '-static-libgcc', '-shared']
-LDFLAGS = ['-lm', '-Wl,-Bstatic', '-lgomp', '-lwinpthread', '-Wl,-Bdynamic']
+if sys.platform == 'win32':
+    OUT = os.path.join(OUT_DIR, 'bitnet_lut.dll')
+    CFLAGS = ['-O3', '-march=native', '-funroll-loops', '-fopenmp', '-static-libgcc', '-shared']
+    LDFLAGS = ['-lm', '-Wl,-Bstatic', '-lgomp', '-lwinpthread', '-Wl,-Bdynamic']
+elif sys.platform.startswith('linux'):
+    OUT = os.path.join(OUT_DIR, 'bitnet_lut.so')
+    CFLAGS = ['-O3', '-march=native', '-funroll-loops', '-fopenmp', '-shared', '-fPIC']
+    LDFLAGS = ['-lm']
+else:
+    raise SystemExit(f'build.py: unsupported platform {sys.platform!r} (supported: Windows, Linux)')
 
 
 def find_gcc():
@@ -27,20 +34,21 @@ def find_gcc():
         p = shutil.which(name)
         if p:
             return p
-    for p in (r'C:\msys64\ucrt64\bin\gcc.exe', r'C:\msys64\mingw64\bin\gcc.exe'):
-        if os.path.exists(p):
-            return p
+    if sys.platform == 'win32':
+        for p in (r'C:\msys64\ucrt64\bin\gcc.exe', r'C:\msys64\mingw64\bin\gcc.exe'):
+            if os.path.exists(p):
+                return p
     return None
 
 
 def build(out=OUT, verbose=True):
-    if sys.platform != 'win32':
-        raise SystemExit('build.py: this runtime is tested on Windows (MSYS2 UCRT64 GCC) only; '
-                         'the spin pool uses Win32 threads, so Linux needs a port.')
     gcc = find_gcc()
     if not gcc:
-        raise SystemExit('gcc not found. Install MSYS2 UCRT64 (pacman -S mingw-w64-ucrt-x86_64-gcc) '
-                         'or set CC=C:\\msys64\\ucrt64\\bin\\gcc.exe')
+        if sys.platform == 'win32':
+            raise SystemExit('gcc not found. Install MSYS2 UCRT64 (pacman -S mingw-w64-ucrt-x86_64-gcc) '
+                             'or set CC=C:\\msys64\\ucrt64\\bin\\gcc.exe')
+        raise SystemExit('gcc not found. Install gcc (e.g. sudo apt-get install -y gcc) '
+                         'or set CC=/usr/bin/gcc')
     for f in (SRC, os.path.join(INC, 'bitnet_lut.h')):
         if not os.path.exists(f):
             raise SystemExit(f'missing source file: {f}')
