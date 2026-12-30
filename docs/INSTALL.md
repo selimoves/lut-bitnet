@@ -3,7 +3,7 @@
 ## Требования
 
 - **ОС:** Windows 10/11 или Linux x86-64. ARM/GPU не поддерживаются.
-- **CPU:** x86-64 с AVX2/FMA (сборка идёт с `-march=native`), 16 ГБ RAM рекомендуется.
+- **CPU:** x86-64 с AVX2/FMA (сборка идёт с `-march=native`; целевую архитектуру можно задать `LUT_BITNET_MARCH`, в Docker-образе — `x86-64-v3`, т.е. AVX2/FMA/BM2), 16 ГБ RAM рекомендуется.
 - **Python:** 3.10+; `numpy>=1.24`, `tokenizers<1` (ставится как зависимость пакета).
   `tokenizers>=1.0` не подходит: API `Tokenizer.encode` изменился, рантайм выдаст ошибку.
 - **Компилятор C:**
@@ -45,13 +45,18 @@ python -m pip install dist/lut_bitnet-0.1.0-py3-none-any.whl
 
 ```bash
 docker build -t lut-bitnet .
-docker run --rm -it -v /path/to/bitnet-2b4t:/model:ro \
-  -e LUT_BITNET_MODEL_DIR=/model lut-bitnet \
+docker run --rm -v /path/to/bitnet-2b4t:/model:ro \
+  -e LUT_BITNET_MODEL_DIR=/model -e LUT_BITNET_CACHE_DIR=/tmp/cache lut-bitnet \
   python3 -m lut_bitnet generate "The capital of France is" -n 16 -t 6
 ```
 
-`Dockerfile` (Ubuntu 24.04 + gcc + python3 + numpy + `tokenizers<1`) собирает ядро и сервис;
-модель в образ не входит — монтируется в `/model`.
+`Dockerfile` (Ubuntu 24.04 + gcc + python3 + numpy + `tokenizers<1`) собирает ядро и сервис с
+`LUT_BITNET_MARCH=x86-64-v3` (нужен CPU с AVX2/FMA); модель в образ не входит — монтируется
+только для чтения в `/model`, кэши (`lut_codes/`, `lm_head_int8.bin`) пишутся в `/tmp/cache`.
+На Linux зависимости ставятся через `python3 -m pip`. `.dockerignore` исключает из контекста
+сборки `models/`, `data/`, `*.safetensors`, `*.bin`, `build/`, `dist/` и `*.egg-info/`. В CI
+`service selftest` с весами не запускается (модель ~1.2 ГБ не скачивается): безвесовой smoke —
+сборка `.so`, загрузка через `ctypes` и `--help` для пакета и сервиса.
 
 ## Загрузка модели
 

@@ -13,14 +13,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, 'lut_bitnet', 'csrc', 'bitnet_lut.c')
 INC = os.path.join(HERE, 'lut_bitnet', 'csrc')
 OUT_DIR = os.path.join(HERE, 'build')
+MARCH = os.environ.get('LUT_BITNET_MARCH', 'native')
 
 if sys.platform == 'win32':
     OUT = os.path.join(OUT_DIR, 'bitnet_lut.dll')
-    CFLAGS = ['-O3', '-march=native', '-funroll-loops', '-fopenmp', '-static-libgcc', '-shared']
+    CFLAGS = ['-O3', f'-march={MARCH}', '-funroll-loops', '-fopenmp', '-static-libgcc', '-shared']
     LDFLAGS = ['-lm', '-Wl,-Bstatic', '-lgomp', '-lwinpthread', '-Wl,-Bdynamic']
 elif sys.platform.startswith('linux'):
     OUT = os.path.join(OUT_DIR, 'bitnet_lut.so')
-    CFLAGS = ['-O3', '-march=native', '-funroll-loops', '-fopenmp', '-shared', '-fPIC']
+    CFLAGS = ['-O3', f'-march={MARCH}', '-funroll-loops', '-fopenmp', '-shared', '-fPIC']
     LDFLAGS = ['-lm']
 else:
     raise SystemExit(f'build.py: unsupported platform {sys.platform!r} (supported: Windows, Linux)')

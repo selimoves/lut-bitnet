@@ -20,14 +20,14 @@ jobs:
       - name: Install Python deps
         shell: pwsh
         run: python -m pip install numpy pytest
-      - name: Build C core, kernel self-check, build service DLL
+      - name: Build C core, kernel/contract tests, mock servers, build service DLL
         shell: msys2 {0}
         run: |
           export PATH="$(cygpath -u "${{ env.pythonLocation }}"):$PATH"
           gcc --version | head -1
           python build.py
-          python -m pytest tests -q -k "kernel_exact_int"
-          python -m pytest server/test_http.py -q -k "not real"
+          python -m pytest tests -q -k "kernel_exact_int or service_contract or cache_dir"
+          python -m pytest server/test_http.py server/test_batched.py server/test_batched_stream.py -q -k "not real"
           python service/service.py build
 
   build-linux:
@@ -42,13 +42,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc
           python -m pip install numpy pytest
-      - name: Build C core, kernel self-check, HTTP mock tests, build service .so
+      - name: Build C core, kernel/contract tests, mock servers, pool smoke, service .so
+        # No model weights (~1.2 GB) are downloaded in CI, so `service selftest` with weights
+        # is not run here; the weightless smoke is building/loading the .so via ctypes.
         run: |
           gcc --version | head -1
           python build.py
-          python -m pytest tests -q -k "kernel_exact_int"
-          python -m pytest server/test_http.py -q -k "not real"
+          python -m pytest tests -q -k "kernel_exact_int or service_contract or cache_dir"
+          python -m pytest server/test_http.py server/test_batched.py server/test_batched_stream.py -q -k "not real"
+          gcc -O2 -march=native -mfma -mavx2 -fopenmp -I lut_bitnet/csrc tests/pool_smoke.c -lm -lpthread -o /tmp/pool_smoke
+          /tmp/pool_smoke
           python service/service.py build
+          python -c "import ctypes; ctypes.CDLL('service/build/bitnet_service.so')"
 
   package-linux:
     runs-on: ubuntu-latest
@@ -69,5 +74,22 @@ jobs:
           python -m lut_bitnet --help
           python -m pip wheel . --no-deps -w dist
           python -m zipfile -l dist/lut_bitnet-0.1.0-py3-none-any.whl | grep -q "lut_bitnet/csrc/bitnet_lut.c"
+          python -m pip install --no-deps --target /tmp/whl dist/*.whl
+          cd /tmp
+          PYTHONPATH=/tmp/whl python -c "import lut_bitnet; assert lut_bitnet.__file__.startswith('/tmp/whl'), lut_bitnet.__file__; assert lut_bitnet.__version__ == '0.1.0', lut_bitnet.__version__; print(lut_bitnet.__version__, lut_bitnet.__file__)"
+          cd "$GITHUB_WORKSPACE"
           python build.py
           python -m pytest tests -q -k "kernel_exact_int"
+
+  docker-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t lut-bitnet-ci .
+      - name: Smoke CLI and service help in container
+        # Model weights are not mounted in CI; full `service selftest` with weights is verified
+        # locally / in Docker with the model, while this job checks image build and `--help`.
+        run: |
+          docker run --rm lut-bitnet-ci python3 -m lut_bitnet --help
+          docker run --rm lut-bitnet-ci python3 service/service.py --help

@@ -112,12 +112,13 @@ def build_service_dll(force=False):
     if not force and os.path.exists(DLL_PATH) and os.path.getmtime(DLL_PATH) >= newest:
         return DLL_PATH
     os.makedirs(os.path.dirname(DLL_PATH), exist_ok=True)
+    MARCH = os.environ.get("LUT_BITNET_MARCH", "native")
     if IS_WIN:
-        cmd = [GCC, "-O3", "-march=native", "-funroll-loops", "-fopenmp", "-static-libgcc",
+        cmd = [GCC, "-O3", f"-march={MARCH}", "-funroll-loops", "-fopenmp", "-static-libgcc",
                "-shared", "-o", DLL_PATH, CSRC, "-lm", "-Wl,-Bstatic", "-lgomp", "-lwinpthread",
                "-Wl,-Bdynamic"]
     elif sys.platform.startswith("linux"):
-        cmd = [GCC, "-O3", "-march=native", "-funroll-loops", "-fopenmp", "-shared", "-fPIC",
+        cmd = [GCC, "-O3", f"-march={MARCH}", "-funroll-loops", "-fopenmp", "-shared", "-fPIC",
                "-o", DLL_PATH, CSRC, "-lm"]
     else:
         raise RuntimeError(f"unsupported platform {sys.platform!r} (supported: Windows, Linux)")

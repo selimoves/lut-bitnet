@@ -37,7 +37,7 @@ Docker: `docker build -t lut-bitnet .` (модель монтируется, с�
 ## Требования
 
 - **ОС:** Windows 10/11 (MSYS2 UCRT64 GCC, `.dll`) и Linux x86-64 (GCC + OpenMP, `.so`), включая сервисный слой `service/` (`.so`); проверено в Windows и в Ubuntu 24.04 (Docker; `service selftest` fp32 и bf16 с весами — `ALL_OK`, exit code 0). В CI веса модели (~1.2 ГБ) не скачиваются, поэтому там проверяются только безвесовые тесты и сборка `.so`, без запуска `service selftest`.
-- **Компилятор:** GCC (MSYS2 UCRT64 15.2 или системный gcc) или `CC=...`; x86-64 с AVX2/FMA.
+- **Компилятор:** GCC (MSYS2 UCRT64 15.2 или системный gcc) или `CC=...`; x86-64 с AVX2/FMA. Целевая архитектура задаётся `LUT_BITNET_MARCH` (по умолчанию `native`; в Docker-образе — `x86-64-v3`, т.е. AVX2/FMA/BM2).
 - **Python:** 3.10+, `numpy`; `tokenizers<1` (для текстовых промптов; на `tokenizers>=1.0` API `Tokenizer.encode` изменился — рантайм выдаст понятную ошибку), `pyarrow` (опционально, WikiText-2 для бенчмарка), `torch` (только для медленного эталонного теста).
 - **Железо:** 16 ГБ RAM; 6–12 потоков; GPU не требуется.
 
@@ -136,11 +136,12 @@ curl -s -X POST http://127.0.0.1:8000/generate -H "Content-Type: application/jso
 
 ```bash
 docker build -t lut-bitnet .
-docker run --rm -v /path/to/bitnet-2b4t:/model:ro -e LUT_BITNET_MODEL_DIR=/model lut-bitnet \
+docker run --rm -v /path/to/bitnet-2b4t:/model:ro \
+  -e LUT_BITNET_MODEL_DIR=/model -e LUT_BITNET_CACHE_DIR=/tmp/cache lut-bitnet \
   python3 -m lut_bitnet generate "The capital of France is" -n 16 -t 6
 ```
 
-`Dockerfile` (Ubuntu 24.04 + gcc + python3 + numpy + `tokenizers<1`) собирает ядро и сервис; модель в образ не входит (монтируется). Без `pyarrow` сервисный `selftest`/`prefix` используют встроенный fallback-текст вместо WikiText-2.
+`Dockerfile` (Ubuntu 24.04 + gcc + python3 + numpy + `tokenizers<1`) собирает ядро и сервис с `LUT_BITNET_MARCH=x86-64-v3` (требуется CPU с AVX2/FMA); модель в образ не входит (монтируется только для чтения, LUT-кэши пишутся в `/tmp/cache` через `LUT_BITNET_CACHE_DIR`). Без `pyarrow` сервисный `selftest`/`prefix` используют встроенный fallback-текст вместо WikiText-2. В CI (`docker-linux`) проверяются только сборка образа и `--help` для пакета и сервиса: `service selftest` с весами в CI не запускается, т.к. модель (~1.2 ГБ) не скачивается; безвесовой smoke — сборка `.so`, загрузка через `ctypes` и `--help`. `.dockerignore` исключает из контекста сборки `models/`, `data/`, `*.safetensors`, `*.bin`, `build/`, `dist/` и `*.egg-info/`.
 
 ## Структура
 

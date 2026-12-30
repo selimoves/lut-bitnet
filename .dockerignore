@@ -1,0 +1,12 @@
+models/
+data/
+*.safetensors
+*.bin
+build/
+service/build/
+service/raw/
+dist/
+*.egg-info/
+__pycache__/
+.git/
+.pytest_cache/
