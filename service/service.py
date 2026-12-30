@@ -703,11 +703,21 @@ def warm_prefix(eng, cache, prefix_tokens, nthreads, slot=None):
     return cache.lookup(list(prefix_tokens), now=now)[0]
 
 
+POLICIES = ("static", "continuous", "refill", "decode-priority")
+
+
 def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_size=64, nthreads=12,
-                     cache=None, eos=EOS, verbose=False):
+                     cache=None, eos=EOS, verbose=False, policy=None, admit_order="fifo"):
     """static = wait until the current batch drains (no decode while any batch member is in
-    prefill); continuous = admit on free slot, one prefill chunk + decode batch per iteration."""
-    assert mode in ("static", "continuous")
+    prefill); continuous = admit on free slot, one prefill chunk + decode batch per iteration;
+    refill = admit on free slot, prefills only in decode-free steps (no mixing);
+    decode-priority = admit on free slot, decode active first, prefill only when no decoders.
+    chunk_size <= 0 means full prompt (no chunking).
+    admit_order: fifo or longest (queue by max_new_tokens descending, LPT)."""
+    if policy is None:
+        policy = mode
+    assert policy in POLICIES, policy
+    assert admit_order in ("fifo", "longest"), admit_order
     R = len(prompts)
     max_slots = int(batch_cap)
     assert max_slots <= eng.max_slots
@@ -718,7 +728,9 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
     mem0 = r9.mem_info()
     t_start = time.perf_counter()
     states = [ReqState(i, p, g, t_start) for i, (p, g) in enumerate(zip(prompts, Gs))]
-    pending = deque(range(R))
+    order = (range(R) if admit_order == "fifo"
+             else sorted(range(R), key=lambda i: (-int(Gs[i]), i)))
+    pending = deque(order)
     free_slots = list(range(max_slots - 1, -1, -1))
     held, active = [], []
     prefill_s = decode_s = 0.0
@@ -749,10 +761,10 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
 
     while pending or active:
         now = time.perf_counter()
-        if mode == "static" and not active and held:
+        if policy == "static" and not active and held:
             free_slots.extend(held)
             held.clear()
-        if mode == "continuous":
+        if policy == "continuous" or policy == "refill" or policy == "decode-priority":
             while pending and free_slots:
                 st = states[pending.popleft()]
                 admit(st, now)
@@ -766,12 +778,15 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
                 n_adm += 1
         pre_st = next((st for st in active if st.phase == "prefill" and not st.done), None)
         decode_reqs = [st for st in active if st.phase == "decode" and not st.done]
-        if mode == "static" and pre_st is not None:
+        if policy in ("static", "refill") and pre_st is not None:
             decode_reqs = []
+        elif policy == "decode-priority" and decode_reqs:
+            pre_st = None
         did_pre = False
         if pre_st is not None:
             rem = pre_st.T - pre_st.pos
-            n = rem if mode == "static" else min(int(chunk_size), rem)
+            full = policy == "static" or chunk_size is None or int(chunk_size) <= 0
+            n = rem if full else min(int(chunk_size), rem)
             ids = pre_st.prompt[pre_st.pos:pre_st.pos + n]
             t0 = time.perf_counter()
             lg = eng.prefill(pre_st.slot, ids, pre_st.pos, nthreads,
@@ -826,10 +841,10 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
         if done_now:
             active = [st for st in active if not st.done]
             for st in done_now:
-                if mode == "continuous":
-                    free_slots.append(st.slot)
-                else:
+                if policy == "static":
                     held.append(st.slot)
+                else:
+                    free_slots.append(st.slot)
         it += 1
         if it > 50000:
             raise RuntimeError("scheduler did not terminate")
@@ -853,7 +868,10 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
     total_prompt = sum(r["prompt_tokens"] for r in rows)
     cstats = cache.stats() if cache is not None else None
     summary = {
-        "mode": mode, "R": R, "batch_cap": batch_cap, "chunk_size": chunk_size if mode == "continuous" else None,
+        "mode": policy, "policy": policy, "admit_order": admit_order,
+        "R": R, "batch_cap": batch_cap,
+        "chunk_size": (None if (policy == "static" or chunk_size is None or int(chunk_size) <= 0)
+                       else int(chunk_size)),
         "nthreads": nthreads, "cache": cache is not None, "eos": eos,
         "makespan_s": makespan, "iterations": it,
         "throughput_gen_tok_s": total_gen / makespan,
@@ -890,7 +908,7 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
         "rss_peak_mb": mem1["peak_working_set_mb"],
     }
     if verbose:
-        log(f"[sched] {mode:10s} R={R} B={batch_cap} t={nthreads} cache={cache is not None}: "
+        log(f"[sched] {policy:10s} R={R} B={batch_cap} t={nthreads} cache={cache is not None}: "
             f"makespan={makespan:.2f}s gen={summary['throughput_gen_tok_s']:.2f} tok/s "
             f"TTFT p50/p90={summary['ttft_ms_p50']:.0f}/{summary['ttft_ms_p90']:.0f} ms "
             f"lat p50={summary['latency_ms_p50']:.0f} ms prefill={prefill_s:.2f}s decode={decode_s:.2f}s "
@@ -1058,6 +1076,18 @@ def cmd_selftest(args):
         "prefill_tokens": res["summary"]["prefill_tokens"],
         "cache_hit_tokens": res["summary"]["cache_hit_tokens"],
     }
+    # (e2) refill scheduler (full-prompt chunks) vs same single-sequence references
+    cache3 = PrefixKVCache(bytes_per_block=bpb, capacity_blocks=32)
+    warm_prefix(eng, cache3, prefix48[:32], nt)
+    res2 = run_schedule_svc(eng, prompts, Gs, policy="refill", batch_cap=8, chunk_size=0,
+                            nthreads=nt, cache=cache3)
+    eq2 = [{"i": x["i"], "equal": bool(x["ref"] == res2["requests"][x["i"]]["gen"])}
+           for x in eq]
+    out["e2_refill_full_chunk_cache_vs_single"] = {
+        "all_equal": all(x["equal"] for x in eq2), "n": len(eq2), "rows": eq2,
+        "makespan_s": res2["summary"]["makespan_s"],
+        "decode_steps": res2["summary"]["decode_steps"],
+        "prefill_calls": res2["summary"]["prefill_calls"]}
 
     # (f) fast B=1 stream (round-9 decode-mode pool reading the same KV) greedy match
     b1 = B1FastStream(eng, slot=0)
@@ -1121,6 +1151,7 @@ def cmd_selftest(args):
         and out["d_batched_varlen_vs_single"]["logits_bit_exact_all"]
         and out["d_batched_varlen_vs_single"]["greedy_gens_equal"]
         and out["e_continuous_chunk32_cache_vs_single"]["all_equal"]
+        and out["e2_refill_full_chunk_cache_vs_single"]["all_equal"]
         and lanes_ok)
     log("[selftest]", json.dumps({k: v for k, v in out.items() if k not in ("e_continuous_chunk32_cache_vs_single",)}, ensure_ascii=False)[:2000])
     log("[selftest] e all_equal:", out["e_continuous_chunk32_cache_vs_single"]["all_equal"],
@@ -1222,6 +1253,119 @@ def cmd_prefix(args):
                 f"exact={rec['all_logits_bit_exact']} greedy_eq={rec['greedy_check_fresh']['equal']}")
         out["by_threads"][str(nt)] = nt_out
     merge_results({"prefix": out})
+
+
+def cmd_bench_sched(args):
+    """Policy/chunk-size/prefix-cache matrix with paired alternation (scheduler_results.json)."""
+    kv_dtype = getattr(args, "kv_dtype", "fp32")
+    eng = SvcEngine(kv_dtype=kv_dtype)
+    tok = r9.get_tokenizer()
+    stream = wiki_stream(tok)
+    nt = int(args.threads)
+    reps = int(args.reps)
+    R_list = [int(x) for x in str(getattr(args, "R", "8,16") or "8,16").split(",")]
+    cache_modes = [x.strip() for x in str(getattr(args, "caches", "cached,nocache") or "cached,nocache").split(",")]
+    P_list = [int(x) for x in str(getattr(args, "prefix", "32") or "32").split(",")]
+    pol_raw = getattr(args, "policy", None) or "static,continuous,refill"
+    policies = [x.strip() for x in str(pol_raw).split(",") if x.strip()]
+    assert all(p in POLICIES for p in policies), policies
+    if getattr(args, "chunk_size", None) is None:
+        chunks = [64, 0]
+    elif isinstance(args.chunk_size, int):
+        chunks = [args.chunk_size]
+    else:
+        chunks = [int(x) for x in str(args.chunk_size).split(",")]
+    order_raw = getattr(args, "admit_order", None) or "fifo"
+    orders = [x.strip() for x in str(order_raw).split(",") if x.strip()]
+    assert all(o in ("fifo", "longest") for o in orders), orders
+    variants = []
+    for p in policies:
+        for c in ([0] if p == "static" else chunks):
+            for o in (["fifo"] if p == "static" else orders):
+                if (p, c, o) not in variants:
+                    variants.append((p, c, o))
+    batch_cap = int(getattr(args, "batch_cap", 8) or 8)
+    out_path = getattr(args, "json", "") or os.path.join(HERE, "scheduler_results.json")
+    res = read_json(out_path) if os.path.exists(out_path) else {}
+    res.setdefault("definition", {
+        "prompts": "32/48-token ChatML prefix + mixed WikiText suffixes (SUF_LENS), G=GS",
+        "policies": list(POLICIES), "chunk_size_0": "full prompt (no chunking)",
+        "throughput": "generated tokens / makespan", "ttft": "arrival t0 -> first token",
+        "runs": "one record per (rep, variant); paired/interleaved order across variants"})
+    res.setdefault("runs", [])
+    res["definition"]["kv_dtype"] = kv_dtype
+    log(f"[sched-bench] t={nt} reps={reps} R={R_list} cache={cache_modes} P={P_list} "
+        f"B={batch_cap} variants={variants}")  # variants: (policy, chunk, admit_order)
+
+    def do_one(R, prompts, Gs, policy, chunk, admit_order, cache_mode, P, rd, nt, tag):
+        cache = (PrefixKVCache(bytes_per_block=eng.kv_bytes_per_block, capacity_blocks=64)
+                 if cache_mode == "cached" else None)
+        if cache is not None:
+            warm_prefix(eng, cache, chat_prefix_ids(tok)[:P], nt)
+        ls = LoadSampler(0.2)
+        ls.start()
+        r = run_schedule_svc(eng, prompts, Gs, policy=policy, batch_cap=batch_cap,
+                             chunk_size=chunk, nthreads=nt, cache=cache, admit_order=admit_order)
+        ls.stop()
+        s = dict(r["summary"])
+        s["load"] = ls.stats()
+        s["name"] = tag
+        s["rep"] = rd
+        res["runs"].append(s)
+        write_json(out_path, res)
+        log(f"[sched-bench] {tag}: makespan={s['makespan_s']:.2f}s "
+            f"gen/s={s['throughput_gen_tok_s']:.2f} ttft50/90={s['ttft_ms_p50']:.0f}/"
+            f"{s['ttft_ms_p90']:.0f} steps={s['decode_steps']} mixed={s['mixed_iterations']} "
+            f"pre={s['prefill_s']:.2f}s dec={s['decode_s']:.2f}s "
+            f"load={s['load']['load_mean']:.0f}%")
+
+    wp, wg = build_bench_prompts(tok, stream, 2, P=min(P_list))
+    run_schedule_svc(eng, wp, [4, 4], policy="continuous", batch_cap=2, chunk_size=64,
+                     nthreads=nt, cache=None)
+
+    for R in R_list:
+        for cache_mode in cache_modes:
+            for P in P_list:
+                if cache_mode == "nocache" and P != P_list[0]:
+                    continue
+                prompts, Gs = build_bench_prompts(tok, stream, R, P=P)
+                for rd in range(reps):
+                    order = list(variants)
+                    if rd % 2 == 1:
+                        order.reverse()
+                    if rd:
+                        sh = rd % len(order)
+                        order = order[sh:] + order[:sh]
+                    for policy, chunk, admit_order in order:
+                        tag = (f"{policy}_c{chunk}_{admit_order}_{cache_mode}_P{P}_R{R}"
+                               f"_B{batch_cap}_t{nt}_r{rd}")
+                        do_one(R, prompts, Gs, policy, chunk, admit_order, cache_mode, P, rd,
+                               nt, tag)
+
+    ver_pol = getattr(args, "verify", "") or ""
+    if ver_pol:
+        assert ver_pol in POLICIES, ver_pol
+        prompts, Gs = build_bench_prompts(tok, stream, 8, P=32)
+        for i in range(8):
+            prompts[i] = prompts[i][:80]
+            Gs[i] = 8
+        cache = PrefixKVCache(bytes_per_block=eng.kv_bytes_per_block, capacity_blocks=32)
+        warm_prefix(eng, cache, chat_prefix_ids(tok)[:32], nt)
+        r = run_schedule_svc(eng, prompts, Gs, policy=ver_pol, batch_cap=8, chunk_size=0,
+                             nthreads=nt, cache=cache,
+                             admit_order=orders[0] if orders else "fifo")
+        eq = []
+        for i in range(8):
+            ref, _ = gen_single_engine(eng, prompts[i], Gs[i], nt, slot=0)
+            got = r["requests"][i]["gen"]
+            eq.append({"i": i, "equal": bool(ref == got), "hit_tokens": r["requests"][i]["hit_tokens"]})
+        v = {"policy": ver_pol, "chunk_size": 0, "admit_order": orders[0] if orders else "fifo",
+             "all_equal": all(x["equal"] for x in eq), "rows": eq, "n": len(eq), "G": 8}
+        res.setdefault("verify", []).append(v)
+        write_json(out_path, res)
+        log(f"[sched-bench] verify {ver_pol}: all_equal={v['all_equal']} n={v['n']}")
+
+    log("[sched-bench] wrote", out_path, "runs:", len(res["runs"]))
 
 
 def cmd_bench(args):
@@ -1643,12 +1787,26 @@ def merge_results(section):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["selftest", "prefix", "bench", "bench12", "benchfix", "benchb1",
-                                    "merge", "all", "build"])
+    ap.add_argument("cmd", choices=["selftest", "prefix", "bench", "bench_sched", "bench12",
+                                    "benchfix", "benchb1", "merge", "all", "build"])
     ap.add_argument("--threads", type=int, default=12)
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--kv-dtype", choices=list(KV_DTYPES), default="fp32",
                     help="KV cache dtype: fp32 (default, bit-exact legacy) or bf16 (2x less KV memory)")
+    ap.add_argument("--policy", default=None,
+                    help="scheduler policy list: static,continuous,refill,decode-priority "
+                         "(with bench_sched; bench --policy P compares P vs static)")
+    ap.add_argument("--chunk-size", default=None,
+                    help="prefill chunk tokens, 0=full prompt; csv list with bench_sched")
+    ap.add_argument("--batch-cap", type=int, default=8)
+    ap.add_argument("--R", default="8,16", help="request counts csv for bench_sched")
+    ap.add_argument("--caches", default="cached,nocache", help="cached,nocache csv")
+    ap.add_argument("--prefix", default="32", help="prefix lengths csv for bench_sched")
+    ap.add_argument("--admit-order", default="fifo",
+                    help="fifo or longest csv for bench_sched (longest = LPT by max_new_tokens)")
+    ap.add_argument("--json", default="", help="output json path for bench_sched")
+    ap.add_argument("--verify", nargs="?", const="refill", default="",
+                    help="verify greedy bit-exactness vs single B=1 for policy (bench_sched)")
     args = ap.parse_args()
     if args.cmd == "build":
         log(build_service_dll(force=True))
@@ -1657,7 +1815,16 @@ def main():
     elif args.cmd == "prefix":
         cmd_prefix(args)
     elif args.cmd == "bench":
-        cmd_bench(args)
+        if args.policy:
+            pols = [x.strip() for x in args.policy.split(",") if x.strip()]
+            if "static" not in pols:
+                pols = ["static"] + pols
+            args.policy = ",".join(pols)
+            cmd_bench_sched(args)
+        else:
+            cmd_bench(args)
+    elif args.cmd == "bench_sched":
+        cmd_bench_sched(args)
     elif args.cmd == "bench12":
         cmd_bench_t12(args)
     elif args.cmd == "benchfix":

@@ -11,6 +11,10 @@ if RUNTIME_DIR not in sys.path:
 from lut_bitnet import Runtime  # noqa: E402
 
 
+def pytest_configure(config):
+    config.addinivalue_line('markers', 'slow: long-context model tests (tens of seconds)')
+
+
 @pytest.fixture(scope='module')
 def rt():
     r = Runtime(threads=6)

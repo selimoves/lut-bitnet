@@ -285,19 +285,24 @@ def _fmt_top5(logits):
 class Runtime:
     """High-level BitNet-2B4T LUT runtime.
 
-    Runtime(model_dir=None, compiled=False, threads=6, dll_path=None, max_len=256, add_bos=True)
+    Runtime(model_dir=None, compiled=False, threads=6, dll_path=None, max_len=128, add_bos=True)
       - generate(prompt, max_new_tokens=32, ...)  greedy B=1 decode (spin pool + unrolled LUT)
       - prefill(prompt, ...)                       whole-prompt forward (hidden + last-token logits)
       - batch_generate(prompts, max_new_tokens=16, ...)  greedy B<=8 batched decode (equal prompt lengths)
+    max_len preallocates the decode/batch KV cache (0.1465 MiB/token/lane; grows on demand).
+    Prefill capacity is independent of max_len and grows to S (<= MAX_POS).
     Code caches are loaded from <model_dir>/lut_codes and built on first use if missing.
     """
 
     def __init__(self, model_dir=None, compiled=False, threads=6, dll_path=None, max_len=128,
                  add_bos=True, verbose=False):
+        max_len = int(max_len)
+        if not (1 <= max_len <= MAX_POS):
+            raise ValueError(f'max_len must be in 1..{MAX_POS}, got {max_len}')
         self.model_dir = resolve_model_dir(model_dir)
         self.compiled = bool(compiled)
         self.default_threads = int(threads)
-        self.max_len = int(max_len)
+        self.max_len = max_len
         self.add_bos = bool(add_bos)
         self.verbose = verbose
         self.dll = LutDLL(dll_path)
