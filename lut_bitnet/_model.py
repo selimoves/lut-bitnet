@@ -311,6 +311,95 @@ class LutModel:
         return int(sum(l['info']['code_bytes'] for l in self.layers.values()))
 
 
+LM_HEAD_DTYPES = ('bf16', 'int8')
+LM_HEAD_INT8_FILE = 'lm_head_int8.bin'
+_LM8_MAGIC = b'LMBITQ8\0'
+_LM8_HDR = struct.calcsize('<8sIIQQ')  # magic, V, K, source safetensors size, mtime_ns
+
+
+def resolve_lm_head_dtype(dtype=None):
+    """'bf16' (default) or 'int8'; env LUT_BITNET_LM_HEAD is used when dtype is None."""
+    v = dtype if dtype is not None else os.environ.get('LUT_BITNET_LM_HEAD', 'bf16')
+    v = str(v).strip().lower()
+    if v not in LM_HEAD_DTYPES:
+        raise ValueError(f'lm_head_dtype must be one of {LM_HEAD_DTYPES}, got {v!r}')
+    return v
+
+
+def lm_head_int8_path(model_dir):
+    return os.path.join(model_dir, LM_HEAD_INT8_FILE)
+
+
+def _src_stat(st):
+    s = os.stat(st.path)
+    return int(s.st_size), int(s.st_mtime_ns)
+
+
+def _read_lm_head_int8(path, V, K, st):
+    if not os.path.exists(path):
+        return None
+    if os.path.getsize(path) != _LM8_HDR + V * K + V * 4:
+        return None
+    with open(path, 'rb') as f:
+        hdr = f.read(_LM8_HDR)
+    if len(hdr) != _LM8_HDR:
+        return None
+    magic, v, k, ssize, smtime = struct.unpack('<8sIIQQ', hdr)
+    if magic != _LM8_MAGIC or v != V or k != K or (ssize, smtime) != _src_stat(st):
+        return None
+    q = np.memmap(path, dtype=np.int8, mode='r', offset=_LM8_HDR, shape=(V, K))
+    sc = np.memmap(path, dtype=np.float32, mode='r', offset=_LM8_HDR + V * K, shape=(V,))
+    return {'q': q, 'scales': sc, 'path': path, 'bytes': int(V * K + V * 4), 'built': False}
+
+
+def _build_lm_head_int8(path, st, V, K, verbose=False):
+    """Per-row symmetric int8 quantization of the tied bf16 embedding/lm_head."""
+    tmp = f'{path}.{os.getpid()}.tmp'
+    emb = st.embed_u16()
+    scales = np.empty(V, dtype=np.float32)
+    t0 = time.perf_counter()
+    ssize, smtime = _src_stat(st)
+    with open(tmp, 'wb') as fo:
+        fo.write(struct.pack('<8sIIQQ', _LM8_MAGIC, V, K, ssize, smtime))
+        for i0 in range(0, V, 512):
+            i1 = min(V, i0 + 512)
+            w = (np.asarray(emb[i0:i1]).astype(np.uint32) << 16).view(np.float32)
+            amax = np.abs(w).max(axis=1)
+            sc = np.where(amax > 0, amax / np.float32(127.0), np.float32(1.0)).astype(np.float32)
+            scales[i0:i1] = sc
+            q = np.clip(np.rint(w / sc[:, None]), -127.0, 127.0).astype(np.int8)
+            fo.write(q.tobytes())
+        fo.write(scales.tobytes())
+    os.replace(tmp, path)
+    if verbose:
+        print(f'[lm_head_int8] built {path} ({V * K / 2**20:.1f} MiB q + {V * 4 / 2**20:.2f} MiB scales) '
+              f'in {time.perf_counter() - t0:.1f}s', flush=True)
+    return _read_lm_head_int8(path, V, K, st)
+
+
+def load_lm_head_int8(st, model_dir=None, verbose=False):
+    """Load (or build + cache in <model_dir>/lm_head_int8.bin) int8 lm_head weights."""
+    model_dir = model_dir or os.path.dirname(st.path)
+    path = lm_head_int8_path(model_dir)
+    shape = st.meta['model.embed_tokens.weight']['shape']
+    V, K = int(shape[0]), int(shape[1])
+    res = _read_lm_head_int8(path, V, K, st)
+    if res is None:
+        res = _build_lm_head_int8(path, st, V, K, verbose=verbose)
+    if res is None:
+        raise RuntimeError(f'failed to build/read int8 lm_head cache: {path}')
+    res['q_ptr'] = int(res['q'].ctypes.data)
+    res['scales_ptr'] = int(res['scales'].ctypes.data)
+    return res
+
+
+def get_lm_head_int8(model, verbose=False):
+    """Cached per LutModel: q (mmap int8 [V,K]), scales (mmap fp32 [V]), C pointers."""
+    if not hasattr(model, '_lm_head_int8'):
+        model._lm_head_int8 = load_lm_head_int8(model.st, verbose=verbose)
+    return model._lm_head_int8
+
+
 def build_cache(model_dir, what=('decode_full', 'prefill_full'), force=False, verbose=True):
     """Build LUT code caches. what: decode_full, decode_comp, prefill_full, prefill_comp."""
     from ._dll import LutDLL

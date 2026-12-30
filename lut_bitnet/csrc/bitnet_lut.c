@@ -1461,12 +1461,14 @@ static void prefill_b8_group(const LutGroup *g, const float *x, int S, float *xv
     }
 }
 
-void bitnet_prefill_step(const BitnetLayer *layers, int n_layers, float *h, int S,
-                         const float *cos_tab, const float *sin_tab, float *x, float *xff,
-                         float *attn_out, int hidden, int inter, int n_heads, int n_kv,
-                         int head_dim, float eps, const float *final_norm,
-                         const unsigned short *W, int V, float *logits, int nthreads,
-                         int do_lm_head, double *prof) {
+static void q8_gemv_rows(const int8_t *Q, const float *scales, const float *xb, float *y,
+                         int K, int i0, int i1);
+static void bitnet_prefill_step_impl(const BitnetLayer *layers, int n_layers, float *h, int S,
+                                     const float *cos_tab, const float *sin_tab, float *x, float *xff,
+                                     float *attn_out, int hidden, int inter, int n_heads, int n_kv,
+                                     int head_dim, float eps, const float *final_norm,
+                                     const unsigned short *W, const signed char *Q, const float *scales,
+                                     int V, float *logits, int nthreads, int do_lm_head, double *prof) {
     int nt = clamp_threads(nthreads);
     float scale = 1.0f / sqrtf((float)head_dim);
     int nchunks = (S + 7) / 8;
@@ -1565,7 +1567,8 @@ void bitnet_prefill_step(const BitnetLayer *layers, int n_layers, float *h, int 
             }
             int i0, i1;
             split_range(V, tid, nth, &i0, &i1);
-            bf16_gemv_rows(W, xb, logits, hidden, i0, i1);
+            if (Q) q8_gemv_rows((const int8_t *)Q, scales, xb, logits, hidden, i0, i1);
+            else bf16_gemv_rows(W, xb, logits, hidden, i0, i1);
             if (prof) {
 #pragma omp barrier
                 PMARK(7);
@@ -1580,6 +1583,28 @@ void bitnet_prefill_step(const BitnetLayer *layers, int n_layers, float *h, int 
     }
     BN_FREE(xv);
     BN_FREE(xb);
+}
+
+void bitnet_prefill_step(const BitnetLayer *layers, int n_layers, float *h, int S,
+                         const float *cos_tab, const float *sin_tab, float *x, float *xff,
+                         float *attn_out, int hidden, int inter, int n_heads, int n_kv,
+                         int head_dim, float eps, const float *final_norm,
+                         const unsigned short *W, int V, float *logits, int nthreads,
+                         int do_lm_head, double *prof) {
+    bitnet_prefill_step_impl(layers, n_layers, h, S, cos_tab, sin_tab, x, xff, attn_out,
+                             hidden, inter, n_heads, n_kv, head_dim, eps, final_norm, W, NULL, NULL,
+                             V, logits, nthreads, do_lm_head, prof);
+}
+
+void bitnet_prefill_step_int8(const BitnetLayer *layers, int n_layers, float *h, int S,
+                              const float *cos_tab, const float *sin_tab, float *x, float *xff,
+                              float *attn_out, int hidden, int inter, int n_heads, int n_kv,
+                              int head_dim, float eps, const float *final_norm,
+                              const signed char *Q, const float *scales, int V, float *logits,
+                              int nthreads, int do_lm_head, double *prof) {
+    bitnet_prefill_step_impl(layers, n_layers, h, S, cos_tab, sin_tab, x, xff, attn_out,
+                             hidden, inter, n_heads, n_kv, head_dim, eps, final_norm, NULL, Q, scales,
+                             V, logits, nthreads, do_lm_head, prof);
 }
 
 // =====================================================================
@@ -1615,6 +1640,130 @@ static void bf16_gemv_batch8_rows(const uint16_t *W, const float *X, float *Y, i
             for (int b = 0; b < B; b++) s[b] += X[(size_t)b * K + d] * wv;
         }
         for (int b = 0; b < B; b++) Y[(size_t)b * V + i] = s[b];
+    }
+}
+
+// =====================================================================
+// Experimental INT8 weight-only lm_head (per-row symmetric scale, AVX2)
+// =====================================================================
+// Q is [V][K] signed char, scales [V] fp32; y[i] = scales[i] * dot(Q[i], xb).
+static inline __m256 q8x8(const int8_t *p) {
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)p)));
+}
+
+static void q8_gemv_rows(const int8_t *Q, const float *scales, const float *xb, float *y,
+                         int K, int i0, int i1) {
+    for (int i = i0; i < i1; i++) {
+        const int8_t *row = Q + (size_t)i * K;
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+        int d = 0;
+        for (; d + 32 <= K; d += 32) {
+            a0 = _mm256_fmadd_ps(_mm256_load_ps(xb + d),      q8x8(row + d),      a0);
+            a1 = _mm256_fmadd_ps(_mm256_load_ps(xb + d + 8),  q8x8(row + d + 8),  a1);
+            a2 = _mm256_fmadd_ps(_mm256_load_ps(xb + d + 16), q8x8(row + d + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_load_ps(xb + d + 24), q8x8(row + d + 24), a3);
+        }
+        float s = hsum256_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+        for (; d < K; d++) s += xb[d] * (float)row[d];
+        y[i] = s * scales[i];
+    }
+}
+
+void int8_gemv_f32(const signed char *Q, const float *scales, const float *x, float *y,
+                   int V, int K, int nthreads) {
+    float *xb = (float *)BN_ALLOC((size_t)K * sizeof(float) + 64);
+    round_bf16_row(x, xb, K);
+    int nt = clamp_threads(nthreads);
+#pragma omp parallel num_threads(nt) if (nt > 1)
+    {
+        int tid = 0, nth = 1;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+        nth = omp_get_num_threads();
+#endif
+        int i0, i1;
+        split_range(V, tid, nth, &i0, &i1);
+        q8_gemv_rows((const int8_t *)Q, scales, xb, y, K, i0, i1);
+    }
+    BN_FREE(xb);
+}
+
+void int8_gemm_f32(const signed char *Q, const float *scales, const float *X, float *Y,
+                   int S, int V, int K, int nthreads) {
+    int Sp = (S + 7) & ~7;
+    float *xb = (float *)BN_ALLOC((size_t)Sp * K * sizeof(float) + 64);
+    round_bf16_row(X, xb, S * K);
+    memset(xb + (size_t)S * K, 0, (size_t)(Sp - S) * K * sizeof(float));
+    int nt = clamp_threads(nthreads);
+#pragma omp parallel for schedule(static) num_threads(nt) if (nt > 1)
+    for (int i = 0; i < V; i++) {
+        const int8_t *row = (const int8_t *)Q + (size_t)i * K;
+        float sc = scales[i];
+        for (int s0 = 0; s0 < S; s0 += 8) {
+            int nb = (S - s0 < 8) ? (S - s0) : 8;
+            __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+            __m256 a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+            const float *x0 = xb + (size_t)(s0 + 0) * K;
+            const float *x1 = xb + (size_t)(s0 + 1) * K;
+            const float *x2 = xb + (size_t)(s0 + 2) * K;
+            const float *x3 = xb + (size_t)(s0 + 3) * K;
+            const float *x4 = xb + (size_t)(s0 + 4) * K;
+            const float *x5 = xb + (size_t)(s0 + 5) * K;
+            const float *x6 = xb + (size_t)(s0 + 6) * K;
+            const float *x7 = xb + (size_t)(s0 + 7) * K;
+            int d = 0;
+            for (; d + 8 <= K; d += 8) {
+                __m256 w = q8x8(row + d);
+                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + d), w, a0);
+                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + d), w, a1);
+                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(x2 + d), w, a2);
+                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(x3 + d), w, a3);
+                a4 = _mm256_fmadd_ps(_mm256_loadu_ps(x4 + d), w, a4);
+                a5 = _mm256_fmadd_ps(_mm256_loadu_ps(x5 + d), w, a5);
+                a6 = _mm256_fmadd_ps(_mm256_loadu_ps(x6 + d), w, a6);
+                a7 = _mm256_fmadd_ps(_mm256_loadu_ps(x7 + d), w, a7);
+            }
+            float acc[8] = { hsum256_ps(a0), hsum256_ps(a1), hsum256_ps(a2), hsum256_ps(a3),
+                             hsum256_ps(a4), hsum256_ps(a5), hsum256_ps(a6), hsum256_ps(a7) };
+            for (; d < K; d++) {
+                float wv = (float)row[d];
+                acc[0] += x0[d] * wv; acc[1] += x1[d] * wv; acc[2] += x2[d] * wv; acc[3] += x3[d] * wv;
+                acc[4] += x4[d] * wv; acc[5] += x5[d] * wv; acc[6] += x6[d] * wv; acc[7] += x7[d] * wv;
+            }
+            for (int t = 0; t < nb; t++) Y[(size_t)(s0 + t) * V + i] = acc[t] * sc;
+        }
+    }
+    BN_FREE(xb);
+}
+
+static void q8_gemv_batch8_rows(const int8_t *Q, const float *scales, const float *X, float *Y,
+                                int V, int K, int B, int i0, int i1) {
+    const float *x0 = X, *x1 = X + K, *x2 = X + 2 * K, *x3 = X + 3 * K;
+    const float *x4 = X + 4 * K, *x5 = X + 5 * K, *x6 = X + 6 * K, *x7 = X + 7 * K;
+    for (int i = i0; i < i1; i++) {
+        const int8_t *row = Q + (size_t)i * K;
+        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+        __m256 a4 = a0, a5 = a0, a6 = a0, a7 = a0;
+        int d = 0;
+        for (; d + 8 <= K; d += 8) {
+            __m256 w = q8x8(row + d);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + d), w, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + d), w, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(x2 + d), w, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(x3 + d), w, a3);
+            a4 = _mm256_fmadd_ps(_mm256_loadu_ps(x4 + d), w, a4);
+            a5 = _mm256_fmadd_ps(_mm256_loadu_ps(x5 + d), w, a5);
+            a6 = _mm256_fmadd_ps(_mm256_loadu_ps(x6 + d), w, a6);
+            a7 = _mm256_fmadd_ps(_mm256_loadu_ps(x7 + d), w, a7);
+        }
+        float s[8] = { hsum256_ps(a0), hsum256_ps(a1), hsum256_ps(a2), hsum256_ps(a3),
+                       hsum256_ps(a4), hsum256_ps(a5), hsum256_ps(a6), hsum256_ps(a7) };
+        for (; d < K; d++) {
+            float wv = (float)row[d];
+            for (int b = 0; b < B; b++) s[b] += X[(size_t)b * K + d] * wv;
+        }
+        float sc = scales[i];
+        for (int b = 0; b < B; b++) Y[(size_t)b * V + i] = s[b] * sc;
     }
 }
 
@@ -2062,19 +2211,22 @@ static void bn_task_lut_unroll(void *a, int tid, int nth) {
     if (t->scales) lut_b1_scale((LutGroup *)t->g, t->scales, tid, nth);
     if (!pl) BN_FREE(Tbuf);
 }
-typedef struct { const uint16_t *W; const float *xb; float *y; int K, V; } BnLmArg;
+typedef struct { const uint16_t *W; const int8_t *Q; const float *scales; const float *xb; float *y;
+                 int K, V; } BnLmArg;
 static void bn_task_lm(void *a, int tid, int nth) {
     BnLmArg *t = (BnLmArg *)a;
     int i0, i1;
     split_range(t->V, tid, nth, &i0, &i1);
-    bf16_gemv_rows(t->W, t->xb, t->y, t->K, i0, i1);
+    if (t->Q) q8_gemv_rows(t->Q, t->scales, t->xb, t->y, t->K, i0, i1);
+    else bf16_gemv_rows(t->W, t->xb, t->y, t->K, i0, i1);
 }
 
 static void bitnet_decode_step_pool_impl(const BitnetLayer *layers, int n_layers, float *h, int pos,
                                          const float *cos, const float *sin, float *x, float *xff,
                                          float *attn_out, float *attn_scratch, int hidden, int inter,
                                          int n_heads, int n_kv, int head_dim, float eps,
-                                         const float *final_norm, const unsigned short *W, int V,
+                                         const float *final_norm, const unsigned short *W,
+                                         const signed char *Q, const float *scales, int V,
                                          float *logits, int nthreads, int do_lm_head, int use_unroll) {
     float scale = 1.0f / sqrtf((float)head_dim);
     float *xb = (float *)BN_ALLOC((size_t)hidden * sizeof(float) + 64);
@@ -2112,7 +2264,8 @@ static void bitnet_decode_step_pool_impl(const BitnetLayer *layers, int n_layers
     if (do_lm_head) {
         rmsnorm_f32(h, final_norm, x, hidden, eps, 1);
         round_bf16_row(x, xb, hidden);
-        BnLmArg la; la.W = W; la.xb = xb; la.y = logits; la.K = hidden; la.V = V;
+        BnLmArg la; la.W = W; la.Q = (const int8_t *)Q; la.scales = scales;
+        la.xb = xb; la.y = logits; la.K = hidden; la.V = V;
         bn_pool_run(bn_task_lm, &la, nt);
     }
     BN_FREE(xb);
@@ -2126,8 +2279,19 @@ void bitnet_decode_step_pool(const BitnetLayer *layers, int n_layers, float *h, 
                              const float *final_norm, const unsigned short *W, int V,
                              float *logits, int nthreads, int do_lm_head) {
     bitnet_decode_step_pool_impl(layers, n_layers, h, pos, cos, sin, x, xff, attn_out, attn_scratch,
-                                 hidden, inter, n_heads, n_kv, head_dim, eps, final_norm, W, V,
-                                 logits, nthreads, do_lm_head, 1);
+                                 hidden, inter, n_heads, n_kv, head_dim, eps, final_norm, W, NULL, NULL,
+                                 V, logits, nthreads, do_lm_head, 1);
+}
+
+void bitnet_decode_step_pool_int8(const BitnetLayer *layers, int n_layers, float *h, int pos,
+                                  const float *cos, const float *sin, float *x, float *xff,
+                                  float *attn_out, float *attn_scratch, int hidden, int inter,
+                                  int n_heads, int n_kv, int head_dim, float eps,
+                                  const float *final_norm, const signed char *Q, const float *scales,
+                                  int V, float *logits, int nthreads, int do_lm_head) {
+    bitnet_decode_step_pool_impl(layers, n_layers, h, pos, cos, sin, x, xff, attn_out, attn_scratch,
+                                 hidden, inter, n_heads, n_kv, head_dim, eps, final_norm, NULL, Q,
+                                 scales, V, logits, nthreads, do_lm_head, 1);
 }
 
 // Round-9 reference: pool + base scalar LUT kernel (bit-exact with the unroll variant).
@@ -2138,8 +2302,8 @@ void bitnet_decode_step_pool_base(const BitnetLayer *layers, int n_layers, float
                                   const float *final_norm, const unsigned short *W, int V,
                                   float *logits, int nthreads, int do_lm_head) {
     bitnet_decode_step_pool_impl(layers, n_layers, h, pos, cos, sin, x, xff, attn_out, attn_scratch,
-                                 hidden, inter, n_heads, n_kv, head_dim, eps, final_norm, W, V,
-                                 logits, nthreads, do_lm_head, 0);
+                                 hidden, inter, n_heads, n_kv, head_dim, eps, final_norm, W, NULL, NULL,
+                                 V, logits, nthreads, do_lm_head, 0);
 }
 
 // =====================================================================
@@ -2150,7 +2314,8 @@ typedef struct {
     float *h; int pos, max_len, B;
     const float *cos, *sin; float *x, *xff, *attn_out;
     int hidden, inter, n_heads, n_kv, head_dim; float eps;
-    const float *final_norm; const unsigned short *W; int V; float *logits;
+    const float *final_norm; const unsigned short *W;
+    const signed char *Q; const float *scales; int V; float *logits;
     int do_lm_head; double *prof;
     float *xv; int max_rows; int lanes;
 } BnBatchArg;
@@ -2276,7 +2441,9 @@ static void bn_batch_task(void *a, int tid, int nth) {
         PB_BAR();
         int i0, i1;
         split_range(t->V, tid, nth, &i0, &i1);
-        bf16_gemv_batch8_rows(t->W, t->x, t->logits, t->V, hidden, B, i0, i1);
+        if (t->Q) q8_gemv_batch8_rows((const int8_t *)t->Q, t->scales, t->x, t->logits,
+                                      t->V, hidden, B, i0, i1);
+        else bf16_gemv_batch8_rows(t->W, t->x, t->logits, t->V, hidden, B, i0, i1);
         if (t->prof) { PB_BAR(); PB_MARK(7); }
     }
     if (t->prof && tid == 0) for (int i = 0; i < 8; i++) t->prof[i] = tp[i];
@@ -2295,7 +2462,8 @@ static void bitnet_batch_decode_step_pool_impl(const BitnetLayer *layers, int n_
                                               const float *sin, float *x, float *xff,
                                               float *attn_out, int hidden, int inter,
                                               int n_heads, int n_kv, int head_dim, float eps,
-                                              const float *final_norm, const unsigned short *W, int V,
+                                              const float *final_norm, const unsigned short *W,
+                                              const signed char *Q, const float *scales, int V,
                                               float *logits, int nthreads, int do_lm_head,
                                               double *prof, int force8) {
     if (B < 1) return;
@@ -2323,7 +2491,7 @@ static void bitnet_batch_decode_step_pool_impl(const BitnetLayer *layers, int n_
     a.layers = layers; a.n_layers = n_layers; a.h = h; a.pos = pos; a.max_len = max_len; a.B = B;
     a.cos = cos; a.sin = sin; a.x = x; a.xff = xff; a.attn_out = attn_out;
     a.hidden = hidden; a.inter = inter; a.n_heads = n_heads; a.n_kv = n_kv; a.head_dim = head_dim;
-    a.eps = eps; a.final_norm = final_norm; a.W = W; a.V = V; a.logits = logits;
+    a.eps = eps; a.final_norm = final_norm; a.W = W; a.Q = Q; a.scales = scales; a.V = V; a.logits = logits;
     a.do_lm_head = do_lm_head; a.prof = prof; a.xv = xv; a.max_rows = max_rows; a.lanes = lanes;
     bn_pool_run(bn_batch_task, &a, nt);
     BN_FREE(xv);
@@ -2338,7 +2506,21 @@ void bitnet_batch_decode_step_pool(const BitnetLayer *layers, int n_layers, floa
                                    float *logits, int nthreads, int do_lm_head, double *prof) {
     bitnet_batch_decode_step_pool_impl(layers, n_layers, h, pos, max_len, B, cos, sin, x, xff,
                                        attn_out, hidden, inter, n_heads, n_kv, head_dim, eps,
-                                       final_norm, W, V, logits, nthreads, do_lm_head, prof, 0);
+                                       final_norm, W, NULL, NULL, V, logits, nthreads, do_lm_head,
+                                       prof, 0);
+}
+
+void bitnet_batch_decode_step_pool_int8(const BitnetLayer *layers, int n_layers, float *h,
+                                        int pos, int max_len, int B, const float *cos,
+                                        const float *sin, float *x, float *xff, float *attn_out,
+                                        int hidden, int inter, int n_heads, int n_kv, int head_dim,
+                                        float eps, const float *final_norm, const signed char *Q,
+                                        const float *scales, int V, float *logits, int nthreads,
+                                        int do_lm_head, double *prof) {
+    bitnet_batch_decode_step_pool_impl(layers, n_layers, h, pos, max_len, B, cos, sin, x, xff,
+                                       attn_out, hidden, inter, n_heads, n_kv, head_dim, eps,
+                                       final_norm, NULL, Q, scales, V, logits, nthreads, do_lm_head,
+                                       prof, 0);
 }
 
 // A/B reference: pool with the 8-lane LUT for every B (isolates the 4-lane gain).
@@ -2350,5 +2532,6 @@ void bitnet_batch_decode_step_pool8(const BitnetLayer *layers, int n_layers, flo
                                     float *logits, int nthreads, int do_lm_head, double *prof) {
     bitnet_batch_decode_step_pool_impl(layers, n_layers, h, pos, max_len, B, cos, sin, x, xff,
                                        attn_out, hidden, inter, n_heads, n_kv, head_dim, eps,
-                                       final_norm, W, V, logits, nthreads, do_lm_head, prof, 1);
+                                       final_norm, W, NULL, NULL, V, logits, nthreads, do_lm_head,
+                                       prof, 1);
 }

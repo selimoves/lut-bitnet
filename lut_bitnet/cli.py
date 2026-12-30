@@ -119,8 +119,9 @@ def cmd_info(args):
 
 
 def build_parser():
-    p = argparse.ArgumentParser(prog='python -m lut_bitnet',
-                                description='BitNet-2B4T exact FP32-LUT CPU runtime (round 10)')
+    prog = 'lut-bitnet' if os.path.basename(sys.argv[0]).lower().startswith('lut-bitnet') else 'python -m lut_bitnet'
+    p = argparse.ArgumentParser(prog=prog,
+                                description='BitNet-2B4T exact FP32-LUT CPU runtime')
     p.add_argument('--version', action='version', version=__version__)
     sub = p.add_subparsers(dest='cmd', required=True)
 

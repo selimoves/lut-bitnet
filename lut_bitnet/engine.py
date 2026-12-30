@@ -9,6 +9,7 @@ import numpy as np
 
 from ._dll import LutDLL
 from ._model import (ST, Tokenizer, LutModel, resolve_model_dir, rope_tables, mem_info,
+                     resolve_lm_head_dtype, get_lm_head_int8,
                      HIDDEN, INTER, N_LAYERS, N_HEADS, N_KV, HEAD_DIM, VOCAB, EPS, BOS, EOS,
                      MAX_POS, SECTIONS)
 
@@ -62,13 +63,15 @@ class FastEngineC:
     for A/B comparisons; omp=True selects the OpenMP (round-9 base) path.
     """
 
-    def __init__(self, model, max_len=256, pool_kernel='unroll'):
+    def __init__(self, model, max_len=256, pool_kernel='unroll', lm_head_dtype=None):
         if max_len > MAX_POS:
             raise ValueError(f'max_len {max_len} exceeds model max positions {MAX_POS}')
         self.model = model
         self.L = model.dll.lib
         self.max_len = int(max_len)
         self.pool_kernel = pool_kernel
+        self.lm_head_dtype = resolve_lm_head_dtype(lm_head_dtype)
+        self._lm8 = get_lm_head_int8(model) if self.lm_head_dtype == 'int8' else None
         self.h = np.zeros(HIDDEN, dtype=np.float32)
         self.x = np.zeros(HIDDEN, dtype=np.float32)
         self.xff = np.zeros(INTER, dtype=np.float32)
@@ -99,6 +102,18 @@ class FastEngineC:
             raise IndexError(f'pos {pos} outside KV cache (max_len={self.max_len})')
         self.embed_token(token_id)
         pk = pool_kernel or self.pool_kernel
+        if self.lm_head_dtype == 'int8':
+            if omp:
+                raise ValueError('lm_head_dtype=int8 supports only the spin-pool path (omp=False)')
+            self.L.bitnet_decode_step_pool_int8(
+                self._layers_ptr, len(self.model.layer_ids), self.h.ctypes.data, int(pos),
+                self.cos_np.ctypes.data + pos * HEAD_DIM * 4,
+                self.sin_np.ctypes.data + pos * HEAD_DIM * 4,
+                self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
+                self.attn_scratch.ctypes.data, HIDDEN, INTER, N_HEADS, N_KV, HEAD_DIM, EPS,
+                self.final_norm.ctypes.data, self._lm8['q_ptr'], self._lm8['scales_ptr'], VOCAB,
+                self.logits.ctypes.data, int(threads), int(bool(do_lm_head)))
+            return self.logits
         if omp:
             fn = self.L.bitnet_decode_step
         elif pk == 'base':
@@ -119,13 +134,15 @@ class PrefillEngineC:
     """Whole-prompt prefill (S rows, 30 layers, causal GQA attention, optional lm_head
     for the last row) in one C/OpenMP call. Uses prefill-mode LUT codes (k4/T4)."""
 
-    def __init__(self, model, max_S=160):
+    def __init__(self, model, max_S=160, lm_head_dtype=None):
         max_S = int(max_S)
         if max_S > MAX_POS:
             raise ValueError(f'max_S {max_S} exceeds model max positions {MAX_POS}')
         self.model = model
         self.L = model.dll.lib
         self.max_S = max_S
+        self.lm_head_dtype = resolve_lm_head_dtype(lm_head_dtype)
+        self._lm8 = get_lm_head_int8(model) if self.lm_head_dtype == 'int8' else None
         self.h = np.zeros((max_S, HIDDEN), dtype=np.float32)
         self.x = np.zeros((max_S, HIDDEN), dtype=np.float32)
         self.xff = np.zeros((max_S, INTER), dtype=np.float32)
@@ -148,12 +165,21 @@ class PrefillEngineC:
         ids_np = np.ascontiguousarray(ids, dtype=np.int32)
         self.L.bf16_rows_f32(self._emb_ptr, ids_np.ctypes.data, S, HIDDEN, self.h.ctypes.data)
         pp = 0 if prof is None else prof.ctypes.data
-        self.L.bitnet_prefill_step(self._layers_ptr, len(self.model.layer_ids), self.h.ctypes.data,
-                                   int(S), self.cos_np.ctypes.data, self.sin_np.ctypes.data,
-                                   self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
-                                   HIDDEN, INTER, N_HEADS, N_KV, HEAD_DIM, EPS,
-                                   self.final_norm.ctypes.data, self._emb_ptr, VOCAB,
-                                   self.logits.ctypes.data, int(threads), int(bool(do_lm_head)), pp)
+        if self.lm_head_dtype == 'int8':
+            self.L.bitnet_prefill_step_int8(
+                self._layers_ptr, len(self.model.layer_ids), self.h.ctypes.data,
+                int(S), self.cos_np.ctypes.data, self.sin_np.ctypes.data,
+                self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
+                HIDDEN, INTER, N_HEADS, N_KV, HEAD_DIM, EPS,
+                self.final_norm.ctypes.data, self._lm8['q_ptr'], self._lm8['scales_ptr'], VOCAB,
+                self.logits.ctypes.data, int(threads), int(bool(do_lm_head)), pp)
+        else:
+            self.L.bitnet_prefill_step(self._layers_ptr, len(self.model.layer_ids), self.h.ctypes.data,
+                                       int(S), self.cos_np.ctypes.data, self.sin_np.ctypes.data,
+                                       self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
+                                       HIDDEN, INTER, N_HEADS, N_KV, HEAD_DIM, EPS,
+                                       self.final_norm.ctypes.data, self._emb_ptr, VOCAB,
+                                       self.logits.ctypes.data, int(threads), int(bool(do_lm_head)), pp)
         return self.h[:S].copy(), (self.logits.copy() if do_lm_head else None)
 
 
@@ -164,13 +190,15 @@ class BatchEngineC:
     for B=5..8); use_pool=False is the round-9 OpenMP reference. Both are bit-exact.
     """
 
-    def __init__(self, model, max_len=64, Bmax=8):
+    def __init__(self, model, max_len=64, Bmax=8, lm_head_dtype=None):
         if max_len > MAX_POS:
             raise ValueError(f'max_len {max_len} exceeds model max positions {MAX_POS}')
         self.model = model
         self.L = model.dll.lib
         self.max_len = int(max_len)
         self.Bmax = int(Bmax)
+        self.lm_head_dtype = resolve_lm_head_dtype(lm_head_dtype)
+        self._lm8 = get_lm_head_int8(model) if self.lm_head_dtype == 'int8' else None
         self.h = np.zeros((8, HIDDEN), dtype=np.float32)
         self.x = np.zeros((8, HIDDEN), dtype=np.float32)
         self.xff = np.zeros((8, INTER), dtype=np.float32)
@@ -206,14 +234,27 @@ class BatchEngineC:
         cos_p = self.cos_np.ctypes.data + pos * HEAD_DIM * 4
         sin_p = self.sin_np.ctypes.data + pos * HEAD_DIM * 4
         if use_pool:
-            fn = self.L.bitnet_batch_decode_step_pool8 if pool_lanes8 else self.L.bitnet_batch_decode_step_pool
-            fn(
-                self._layers_ptr, len(self.model.layer_ids), self.h.ctypes.data,
-                int(pos), int(self.max_len), int(B), cos_p, sin_p,
-                self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
-                HIDDEN, INTER, N_HEADS, N_KV, HEAD_DIM, EPS, self.final_norm.ctypes.data,
-                self._emb_ptr, VOCAB, self.logits.ctypes.data, int(threads), int(bool(do_lm_head)), pp)
+            if self.lm_head_dtype == 'int8':
+                if pool_lanes8:
+                    raise ValueError('lm_head_dtype=int8 does not support pool_lanes8=True')
+                self.L.bitnet_batch_decode_step_pool_int8(
+                    self._layers_ptr, len(self.model.layer_ids), self.h.ctypes.data,
+                    int(pos), int(self.max_len), int(B), cos_p, sin_p,
+                    self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
+                    HIDDEN, INTER, N_HEADS, N_KV, HEAD_DIM, EPS, self.final_norm.ctypes.data,
+                    self._lm8['q_ptr'], self._lm8['scales_ptr'], VOCAB, self.logits.ctypes.data,
+                    int(threads), int(bool(do_lm_head)), pp)
+            else:
+                fn = self.L.bitnet_batch_decode_step_pool8 if pool_lanes8 else self.L.bitnet_batch_decode_step_pool
+                fn(
+                    self._layers_ptr, len(self.model.layer_ids), self.h.ctypes.data,
+                    int(pos), int(self.max_len), int(B), cos_p, sin_p,
+                    self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
+                    HIDDEN, INTER, N_HEADS, N_KV, HEAD_DIM, EPS, self.final_norm.ctypes.data,
+                    self._emb_ptr, VOCAB, self.logits.ctypes.data, int(threads), int(bool(do_lm_head)), pp)
         else:
+            if self.lm_head_dtype == 'int8':
+                raise ValueError('lm_head_dtype=int8 supports only the spin-pool path (use_pool=True)')
             self.L.bitnet_batch_decode_step(
                 self._layers_ptr, len(self.model.layer_ids), self.h.ctypes.data,
                 int(pos), int(self.max_len), int(B), cos_p, sin_p,
@@ -285,17 +326,20 @@ def _fmt_top5(logits):
 class Runtime:
     """High-level BitNet-2B4T LUT runtime.
 
-    Runtime(model_dir=None, compiled=False, threads=6, dll_path=None, max_len=128, add_bos=True)
+    Runtime(model_dir=None, compiled=False, threads=6, dll_path=None, max_len=128, add_bos=True,
+            lm_head_dtype=None)
       - generate(prompt, max_new_tokens=32, ...)  greedy B=1 decode (spin pool + unrolled LUT)
       - prefill(prompt, ...)                       whole-prompt forward (hidden + last-token logits)
       - batch_generate(prompts, max_new_tokens=16, ...)  greedy B<=8 batched decode (equal prompt lengths)
     max_len preallocates the decode/batch KV cache (0.1465 MiB/token/lane; grows on demand).
     Prefill capacity is independent of max_len and grows to S (<= MAX_POS).
     Code caches are loaded from <model_dir>/lut_codes and built on first use if missing.
+    lm_head_dtype: 'bf16' (default, exact) or experimental 'int8' weight-only lm_head
+    (also via env LUT_BITNET_LM_HEAD; quantized cache <model_dir>/lm_head_int8.bin).
     """
 
     def __init__(self, model_dir=None, compiled=False, threads=6, dll_path=None, max_len=128,
-                 add_bos=True, verbose=False):
+                 add_bos=True, verbose=False, lm_head_dtype=None):
         max_len = int(max_len)
         if not (1 <= max_len <= MAX_POS):
             raise ValueError(f'max_len must be in 1..{MAX_POS}, got {max_len}')
@@ -305,6 +349,7 @@ class Runtime:
         self.max_len = max_len
         self.add_bos = bool(add_bos)
         self.verbose = verbose
+        self.lm_head_dtype = resolve_lm_head_dtype(lm_head_dtype)
         self.dll = LutDLL(dll_path)
         self.st = ST(os.path.join(self.model_dir, 'model.safetensors'))
         self.tokenizer = Tokenizer(os.path.join(self.model_dir, 'tokenizer.json'))
@@ -333,7 +378,8 @@ class Runtime:
             return ent
         if ent is not None:
             cap = max(cap, need_len)
-        eng = FastEngineC(self._get_model('decode', compiled), max_len=cap)
+        eng = FastEngineC(self._get_model('decode', compiled), max_len=cap,
+                          lm_head_dtype=self.lm_head_dtype)
         self._decode_engines[bool(compiled)] = eng
         return eng
 
@@ -344,7 +390,8 @@ class Runtime:
         if ent is not None and ent.max_S >= S:
             return ent
         cap = min(MAX_POS, max(160, S))
-        eng = PrefillEngineC(self._get_model('prefill', compiled), max_S=cap)
+        eng = PrefillEngineC(self._get_model('prefill', compiled), max_S=cap,
+                             lm_head_dtype=self.lm_head_dtype)
         self._prefill_engines[bool(compiled)] = eng
         return eng
 
@@ -355,7 +402,8 @@ class Runtime:
         ent = self._batch_engines.get(bool(compiled))
         if ent is not None and ent.max_len >= need_len:
             return ent
-        eng = BatchEngineC(self._get_model('prefill', compiled), max_len=cap)
+        eng = BatchEngineC(self._get_model('prefill', compiled), max_len=cap,
+                           lm_head_dtype=self.lm_head_dtype)
         self._batch_engines[bool(compiled)] = eng
         return eng
 

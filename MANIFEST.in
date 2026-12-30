@@ -1,0 +1,6 @@
+include README.md LICENSE CHANGELOG.md requirements.txt build.py Dockerfile
+recursive-include lut_bitnet/csrc *.c *.h
+recursive-include docs *.md
+recursive-include tests *.py
+recursive-include server *.py *.md
+recursive-include service *.py *.c *.md

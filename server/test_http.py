@@ -314,7 +314,8 @@ def test_real_health(real_server):
     st, _, body = http_req(base, 'GET', '/health')
     d = json.loads(body)
     assert st == 200 and d['status'] == 'ok' and d['model'] == 'bitnet-2b4t'
-    assert d['threads'] == 6 and d['version'] == '10.0'
+    from lut_bitnet import __version__
+    assert d['threads'] == 6 and d['version'] == __version__
 
 
 def test_real_nonstream_matches_runtime(real_server):

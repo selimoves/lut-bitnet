@@ -100,6 +100,15 @@ BN_API void bf16_gemm_f32(const unsigned short *W, const float *X, float *Y,
 // Force OpenMP threads used by default (optional; kernels take explicit nthreads).
 BN_API int bitnet_omp_max_threads(void);
 
+// ---------------- experimental INT8 weight-only lm_head (per-row symmetric) ----------------
+// Q [V][K] int8, scales [V] fp32 (dequant w = q * scale); x fp32 rounded to bf16
+// inside (same activation path as the BF16 lm_head); y [V] fp32.
+BN_API void int8_gemv_f32(const signed char *Q, const float *scales, const float *x,
+                          float *y, int V, int K, int nthreads);
+// X [S][K] fp32 (rounded to bf16 inside), Y [S][V] fp32.
+BN_API void int8_gemm_f32(const signed char *Q, const float *scales, const float *X,
+                          float *Y, int S, int V, int K, int nthreads);
+
 // ---------------- fused single-token decode step (one OpenMP region) ----------------
 typedef struct {
     void *qkv_h, *o_h, *gu_h, *down_h;          // LUT groups (decode mode): M=3,1,2,1
@@ -186,6 +195,32 @@ BN_API void bitnet_batch_decode_step_pool8(const BitnetLayer *layers, int n_laye
                                            int head_dim, float eps, const float *final_norm,
                                            const unsigned short *W, int V, float *logits, int nthreads,
                                            int do_lm_head, double *prof);
+
+// ---------------- experimental INT8 lm_head variants of the fused paths ----------------
+// Same layer math/API as bitnet_decode_step_pool / bitnet_prefill_step /
+// bitnet_batch_decode_step_pool (pool path only), but the final lm_head uses the
+// INT8 weight-only kernel: logits[i] = scales[i] * dot(Q[i], bf16(x)).
+BN_API void bitnet_decode_step_pool_int8(const BitnetLayer *layers, int n_layers, float *h, int pos,
+                                         const float *cos, const float *sin, float *x, float *xff,
+                                         float *attn_out, float *attn_scratch, int hidden, int inter,
+                                         int n_heads, int n_kv, int head_dim, float eps,
+                                         const float *final_norm, const signed char *Q,
+                                         const float *scales, int V, float *logits, int nthreads,
+                                         int do_lm_head);
+BN_API void bitnet_prefill_step_int8(const BitnetLayer *layers, int n_layers, float *h, int S,
+                                     const float *cos_tab, const float *sin_tab, float *x,
+                                     float *xff, float *attn_out, int hidden, int inter,
+                                     int n_heads, int n_kv, int head_dim, float eps,
+                                     const float *final_norm, const signed char *Q,
+                                     const float *scales, int V, float *logits, int nthreads,
+                                     int do_lm_head, double *prof);
+BN_API void bitnet_batch_decode_step_pool_int8(const BitnetLayer *layers, int n_layers, float *h,
+                                               int pos, int max_len, int B,
+                                               const float *cos, const float *sin, float *x, float *xff,
+                                               float *attn_out, int hidden, int inter, int n_heads, int n_kv,
+                                               int head_dim, float eps, const float *final_norm,
+                                               const signed char *Q, const float *scales, int V,
+                                               float *logits, int nthreads, int do_lm_head, double *prof);
 
 #ifdef __cplusplus
 }

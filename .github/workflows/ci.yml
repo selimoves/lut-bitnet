@@ -49,3 +49,25 @@ jobs:
           python -m pytest tests -q -k "kernel_exact_int"
           python -m pytest server/test_http.py -q -k "not real"
           python service/service.py build
+
+  package-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install gcc and package (editable)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc
+          python -m pip install -e ".[dev]"
+      - name: Entry points, C core, kernel test, wheel
+        run: |
+          lut-bitnet --help
+          lut-bitnet --version | grep -qx 0.1.0
+          python -m lut_bitnet --help
+          python -m pip wheel . --no-deps -w dist
+          python -m zipfile -l dist/lut_bitnet-0.1.0-py3-none-any.whl | grep -q "lut_bitnet/csrc/bitnet_lut.c"
+          python build.py
+          python -m pytest tests -q -k "kernel_exact_int"

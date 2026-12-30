@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lut-bitnet"
+version = "0.1.0"
+description = "Exact FP32 LUT CPU runtime for ternary LLM BitNet-2B4T (numpy + C core via ctypes)"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "lut-bitnet contributors"}]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "tokenizers<1",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+lut-bitnet = "lut_bitnet.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/selimoves/lut-bitnet"
+Repository = "https://github.com/selimoves/lut-bitnet"
+
+[tool.setuptools.packages.find]
+include = ["lut_bitnet*"]
+
+[tool.setuptools.package-data]
+lut_bitnet = ["csrc/*.c", "csrc/*.h"]

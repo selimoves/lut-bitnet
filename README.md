@@ -18,7 +18,21 @@
 - **Prefill:** S=64/128 — ~88–95 ток/с на 6 потоках (147 ток/с в тихом окне на 12); длинный контекст (6 потоков, WikiText-2): S=256 — 96,9 ток/с, S=512 — 85,9, S=1024 — 64,5, S=2048 — 29,2 (KV 301 MiB, RSS до 7,1 ГБ); практично до 512–1024, S=2048 маргинально, S=4096 риск OOM. Подробности — `docs/LONG_CONTEXT.md`.
 - **Батч B=8:** до **56 ток/с** суммарно (12 потоков).
 - **Память:** ~1.1–1.3 ГБ decode, 1.6–2.1 ГБ prefill/batch; веса читаются mmap, коды LUT ~398 МиБ (decode) / 497 МиБ (prefill).
+- **`lm_head` (выходной словарь):** ~18–25 мс (28–38% decode) — упирается в DRAM-полку (~33–35 ГБ/с); точные оптимизации дают <3–5%. Есть экспериментальный lossy-режим `Runtime(lm_head_dtype="int8")` / `LUT_BITNET_LM_HEAD=int8` (int8 weight-only, per-row scale, только `lm_head`): слой ×1.8–2.0, decode ×1.12–1.16, RSS −312 МБ, NLL +0.00155 (+0.048%), argmax 98.4%; по умолчанию остаётся точный BF16. Подробности — `docs/LM_HEAD.md`.
 - **Сравнение с bitnet.cpp:** мы быстрее на 6 потоках в decode (×1.37) и prefill (×1.3–1.5) и точнее (bitnet.cpp использует int8-активации: NLL +0.003, top-1 97.0%); на 1 потоке bitnet.cpp быстрее в decode (×1.2). Числа зависят от машины и фоновой нагрузки.
+
+## Установка (v0.1.0)
+
+Подробно — [docs/INSTALL.md](docs/INSTALL.md), история — [CHANGELOG.md](CHANGELOG.md).
+
+```bash
+git clone https://github.com/selimoves/lut-bitnet.git && cd lut-bitnet
+python -m pip install -e ".[dev]"   # пакет + команда lut-bitnet
+python build.py                      # C-ядро -> build/bitnet_lut.{dll,so}
+lut-bitnet --help
+```
+
+Docker: `docker build -t lut-bitnet .` (модель монтируется, см. `docs/INSTALL.md` и раздел Docker ниже).
 
 ## Требования
 
@@ -152,8 +166,8 @@ lut-bitnet/
 
 ## Дорожная карта
 
-- Сделано: Linux x86-64 порт ядра и сервиса + CI/Docker, HTTP/SSE-сервер, bf16-KV, 4-полосный батч B≤4, политика `refill`, длинный контекст до S=2048 (тесты/доки).
-- Осталось: ARM/GPU-порты, ускорение `lm_head` (24 мс, ~34% decode), GPU-ready QAT SmolLM2-135M → ternary и валидация сертифицированного слоя на GPU/ARM (скрипты — в исследовательском репозитории).
+- Сделано: Linux x86-64 порт ядра и сервиса + CI/Docker, HTTP/SSE-сервер, bf16-KV, 4-полосный батч B≤4, политика `refill`, длинный контекст до S=2048, упаковка v0.1.0 (`pip install -e .`, Docker), исследование `lm_head` (DRAM-bound; опциональный int8-режим).
+- Осталось: ARM/GPU-порты, HTTP с батчингом/очередью, GPU-ready QAT SmolLM2-135M → ternary и валидация сертифицированного слоя на GPU/ARM (скрипты — в исследовательском репозитории).
 
 ## Лицензия
 

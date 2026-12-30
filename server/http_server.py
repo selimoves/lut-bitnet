@@ -1,7 +1,7 @@
 """Minimal single-worker HTTP server for lut-bitnet (stdlib only).
 
 Endpoints:
-  GET  /health   -> {"status":"ok","model":"bitnet-2b4t","threads":6,"version":"10.0"}
+  GET  /health   -> {"status":"ok","model":"bitnet-2b4t","threads":6,"version":"0.1.0"}
   POST /generate -> JSON body {"prompt": str, "max_new_tokens": int = 32,
                                "stream": bool = false, "add_bos": bool = true}
        stream=false: JSON stats + text/token_ids

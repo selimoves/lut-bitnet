@@ -66,6 +66,8 @@ class LutDLL:
         L.rope_attn_prefill_f32.argtypes = [P, P, P, P, I, P, P, I, I, I, F, I]
         L.bf16_gemv_f32.argtypes = [P, P, P, I, I, I]
         L.bf16_gemm_f32.argtypes = [P, P, P, I, I, I, I]
+        L.int8_gemv_f32.argtypes = [P, P, P, P, I, I, I]
+        L.int8_gemm_f32.argtypes = [P, P, P, P, I, I, I, I]
         L.bitnet_omp_max_threads.restype = I
         # fused steps
         L.bitnet_decode_step.argtypes = [P, I, P, I, P, P, P, P, P, P, I, I, I, I, I, F, P, P, I, P, I, I]
@@ -78,6 +80,9 @@ class LutDLL:
         L.bitnet_decode_step_pool_base.argtypes = [P, I, P, I, P, P, P, P, P, P, I, I, I, I, I, F, P, P, I, P, I, I]
         L.bitnet_batch_decode_step_pool.argtypes = [P, I, P, I, I, I, P, P, P, P, P, I, I, I, I, I, F, P, P, I, P, I, I, P]
         L.bitnet_batch_decode_step_pool8.argtypes = [P, I, P, I, I, I, P, P, P, P, P, I, I, I, I, I, F, P, P, I, P, I, I, P]
+        L.bitnet_decode_step_pool_int8.argtypes = [P, I, P, I, P, P, P, P, P, P, I, I, I, I, I, F, P, P, P, I, P, I, I]
+        L.bitnet_prefill_step_int8.argtypes = [P, I, P, I, P, P, P, P, P, I, I, I, I, I, F, P, P, P, I, P, I, I, P]
+        L.bitnet_batch_decode_step_pool_int8.argtypes = [P, I, P, I, I, I, P, P, P, P, P, I, I, I, I, I, F, P, P, P, I, P, I, I, P]
         self.handles = []
 
     def destroy(self):
