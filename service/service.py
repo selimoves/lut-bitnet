@@ -5,7 +5,9 @@
     (bitnet_svc_prefill_kv: KV-writing prefill at any offset; bitnet_svc_batch_decode:
     batched decode B<=8 with per-sequence positions and KV pointers).
   - SvcEngine: KV slot pool, prefill chunks, batched decode, B=1 fast stream (decode-mode
-    round-9 pool reading the same KV layout).
+    round-9 pool reading the same KV layout). Optional kv_dtype="fp32" (default) or "bf16":
+    bf16 stores KV as uint16 bf16 bits (RNE) and converts to fp32 in registers inside
+    attention (2x smaller KV/prefix memory; fp32 path unchanged). See BF16_KV.md.
   - PrefixKVCache: chained 16-token blocks (blake2b keys), LRU + byte cap, optional
     wall-clock TTL, per-tenant pools with block/session quotas, pinned shared template.
   - run_schedule(): static (wait-for-batch-drain) vs continuous (iteration-level admission)
@@ -47,6 +49,29 @@ BLOCK = 16
 KV_ROW = 5 * 128                       # n_kv * head_dim
 KV_BYTES_PER_TOKEN = 30 * 2 * KV_ROW * 4   # fp32 K+V, 153600 B = 0.1536 MB
 KV_BYTES_PER_BLOCK = BLOCK * KV_BYTES_PER_TOKEN  # 2457600 B
+KV_BYTES_PER_TOKEN_BF16 = 30 * 2 * KV_ROW * 2  # bf16 K+V, 76800 B = 0.0768 MB
+KV_BYTES_PER_BLOCK_BF16 = BLOCK * KV_BYTES_PER_TOKEN_BF16  # 1228800 B = 1.2288 MB
+KV_DTYPES = ("fp32", "bf16")
+
+
+def kv_bytes_per_token(kv_dtype="fp32"):
+    return KV_BYTES_PER_TOKEN_BF16 if kv_dtype == "bf16" else KV_BYTES_PER_TOKEN
+
+
+def kv_bytes_per_block(kv_dtype="fp32"):
+    return KV_BYTES_PER_BLOCK_BF16 if kv_dtype == "bf16" else KV_BYTES_PER_BLOCK
+
+
+def bf16_pack_np(a):
+    """fp32 -> uint16 bf16 bits, round-to-nearest-even (matches C f32_to_bf16_rne)."""
+    u = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
+    lsb = (u >> 16) & 1
+    return ((u + np.uint32(0x7FFF) + lsb) >> 16).astype(np.uint16)
+
+
+def bf16_unpack_np(u):
+    """uint16 bf16 bits -> fp32."""
+    return (np.ascontiguousarray(u, dtype=np.uint16).astype(np.uint32) << 16).view(np.float32)
 EOS = 128001
 SYS48 = ("You are a helpful AI assistant. Answer the user's questions clearly and concisely. "
          "If you do not know, say so.")
@@ -105,6 +130,13 @@ def bind_svc(dll):
     L.bitnet_svc_prefill_kv.restype = None
     L.bitnet_svc_batch_decode.argtypes = sig_dec
     L.bitnet_svc_batch_decode.restype = None
+    L.bitnet_svc_prefill_kv_bf16.argtypes = sig_pre
+    L.bitnet_svc_prefill_kv_bf16.restype = None
+    L.bitnet_svc_batch_decode_bf16.argtypes = sig_dec
+    L.bitnet_svc_batch_decode_bf16.restype = None
+    L.bitnet_svc_decode_step_pool_bf16.argtypes = [
+        P, I, P, I, P, P, P, P, P, P, I, I, I, I, I, F, P, P, I, P, I, I]
+    L.bitnet_svc_decode_step_pool_bf16.restype = None
 
 
 # --------------------------------------------------------------------------- CPU load sampler
@@ -167,9 +199,18 @@ def wiki_stream(tok, use_cache=True):
 
 
 class SvcEngine:
-    """Service engine: mode-1 LUT model used for both KV-writing prefill and batched decode."""
+    """Service engine: mode-1 LUT model used for both KV-writing prefill and batched decode.
 
-    def __init__(self, max_S=192, max_slots=8, cap=224):
+    kv_dtype="fp32" (default, bit-exact legacy layout) or "bf16": KV slots hold uint16
+    bf16 bits (RNE packing on write, bf16->fp32 conversion in registers inside attention),
+    halving KV pool memory (0.1536 -> 0.0768 MB/token).
+    """
+
+    def __init__(self, max_S=192, max_slots=8, cap=224, kv_dtype="fp32"):
+        assert kv_dtype in KV_DTYPES, kv_dtype
+        self.kv_dtype = kv_dtype
+        self.kv_bytes_per_token = kv_bytes_per_token(kv_dtype)
+        self.kv_bytes_per_block = kv_bytes_per_block(kv_dtype)
         build_service_dll()
         self.st = r9.ST(r9.MODEL_PATH)
         self.dll = r9.LutDLL(DLL_PATH)
@@ -198,9 +239,11 @@ class SvcEngine:
         self._cos_ptr = r9._COS_NP.ctypes.data
         self._sin_ptr = r9._SIN_NP.ctypes.data
         self.prof_buf = np.zeros(8, dtype=np.float64)
-        self.kv = np.zeros((self.max_slots, self.nl, 2, self.cap, KV_ROW), dtype=np.float32)
+        kv_np_dtype = np.uint16 if kv_dtype == "bf16" else np.float32
+        self.kv = np.zeros((self.max_slots, self.nl, 2, self.cap, KV_ROW), dtype=kv_np_dtype)
         self.kv_pool_bytes = int(self.kv.nbytes)
-        self._half = self.cap * KV_ROW * 4
+        self._kv_el = int(self.kv.itemsize)
+        self._half = self.cap * KV_ROW * self._kv_el
         self._layer_stride = 2 * self._half
         self._slot_base = self.kv.ctypes.data
         self._slot_stride = self.nl * self._layer_stride
@@ -226,7 +269,9 @@ class SvcEngine:
         ids_np = np.ascontiguousarray(ids, dtype=np.int32)
         self.L.bf16_rows_f32(self._emb_ptr, ids_np.ctypes.data, S, r9.HIDDEN, self.h.ctypes.data)
         pp = 0 if prof is None else prof.ctypes.data
-        self.L.bitnet_svc_prefill_kv(
+        fn = (self.L.bitnet_svc_prefill_kv_bf16 if self.kv_dtype == "bf16"
+              else self.L.bitnet_svc_prefill_kv)
+        fn(
             self.layers_ptr, self.nl, self.h.ctypes.data, S, int(offset),
             self._cos_ptr, self._sin_ptr, self._slot_kc[slot], self._slot_vc[slot],
             self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
@@ -247,7 +292,9 @@ class SvcEngine:
             kptr[:, b] = self._slot_ptrs[s]
             vptr[:, b] = self._slot_ptrs[s] + self._half
         pp = 0 if prof is None else prof.ctypes.data
-        self.L.bitnet_svc_batch_decode(
+        fn = (self.L.bitnet_svc_batch_decode_bf16 if self.kv_dtype == "bf16"
+              else self.L.bitnet_svc_batch_decode)
+        fn(
             self.layers_ptr, self.nl, self.h.ctypes.data, pos_np.ctypes.data, B,
             self._cos_ptr, self._sin_ptr, kptr.ctypes.data, vptr.ctypes.data,
             self.x.ctypes.data, self.xff.ctypes.data, self.attn_out.ctypes.data,
@@ -258,6 +305,8 @@ class SvcEngine:
 
     def copy_blocks_in(self, slot, payloads):
         for b, pl in enumerate(payloads):
+            assert pl.dtype == self.kv.dtype and pl.shape == (self.nl, 2, BLOCK, KV_ROW), \
+                (pl.dtype, pl.shape, self.kv_dtype)
             self.kv[slot, :, :, b * BLOCK:(b + 1) * BLOCK, :] = pl
 
     def extract_block(self, slot, b):
@@ -267,7 +316,8 @@ class SvcEngine:
 class B1FastStream:
     """Single-stream B=1 with the round-9 decode-mode LUT + spin pool. Prefill is
     bitnet_svc_prefill_kv (mode-1) into a slot KV; decode is bitnet_decode_step_pool
-    (decode-mode k5/T8 LUT) reading the same fp32 KV layout."""
+    (decode-mode k5/T8 LUT) reading the same KV layout: fp32 by default, or bf16 via
+    bitnet_svc_decode_step_pool_bf16 when eng.kv_dtype == "bf16"."""
 
     def __init__(self, eng, slot=0):
         self.eng = eng
@@ -304,7 +354,9 @@ class B1FastStream:
         self._id[0] = int(tok)
         L = self.L
         L.bf16_rows_f32(self.eng._emb_ptr, self._id.ctypes.data, 1, r9.HIDDEN, self.h.ctypes.data)
-        L.bitnet_decode_step_pool(
+        fn = (L.bitnet_svc_decode_step_pool_bf16 if self.eng.kv_dtype == "bf16"
+              else L.bitnet_decode_step_pool)
+        fn(
             self.layers_ptr, self.nl, self.h.ctypes.data, int(pos),
             r9._cos_ptr(pos), r9._sin_ptr(pos), self.x.ctypes.data, self.xff.ctypes.data,
             self.attn_out.ctypes.data, self.scratch.ctypes.data, r9.HIDDEN, r9.INTER,
@@ -355,8 +407,10 @@ def gen_single_fast(b1, prompt, G, nthreads, eos=EOS, timings=None):
 class PrefixKVCache:
     """Chained-block KV cache (block 16, blake2b(parent_key, tokens) keys).
 
-    - live mode: entries hold fp32 KV payload [n_layers, 2, 16, 640]; on lookup hit the
-      caller copies payload blocks into the request slot and prefills only the suffix.
+    - live mode: entries hold KV payload [n_layers, 2, 16, 640], float32 in fp32 mode or
+      uint16 bf16 bits in bf16 mode (bytes_per_block = KV_BYTES_PER_BLOCK(_BF16));
+      on lookup hit the caller copies payload blocks into the request slot and prefills
+      only the suffix.
     - simulation mode: payload=None, bytes still counted per block (bpb).
     - LRU by last touch (OrderedDict), optional capacity_blocks (shared) or per-tenant
       quota, optional wall-clock TTL (idle expiry of blocks and sessions), optional
@@ -586,6 +640,34 @@ def check_cache_unit():
             "template_shared_pinned": True}
 
 
+def check_bf16_unit():
+    """RNE bf16 pack/unpack unit checks + KV/prefix memory exactly 2x smaller."""
+    # bit patterns: exact, ties to even (both directions), negative, subnormal, inf
+    vals = np.array([0x00000000, 0x3F800000, 0xBF800000, 0x3FC00000, 0x40490FDB,
+                     0x0DA24260, 0x7149F2CA, 0x3F808000, 0x3F818000, 0x3F828000,
+                     0xBF808000, 0x00008000], dtype=np.uint32).view(np.float32)
+    got = bf16_pack_np(vals)
+    exp = np.array([0x0000, 0x3F80, 0xBF80, 0x3FC0, 0x4049, 0x0DA2, 0x714A,
+                    0x3F80, 0x3F82, 0x3F82, 0xBF80, 0x0000], dtype=np.uint16)
+    assert np.array_equal(got, exp), (got, exp)
+    # round-trip: unpack then repack is identity; unpack is exact shift
+    rnd = np.random.default_rng(0).standard_normal(4096).astype(np.float32)
+    u = bf16_pack_np(rnd)
+    assert np.array_equal(bf16_pack_np(bf16_unpack_np(u)), u)
+    assert np.array_equal(bf16_unpack_np(u).view(np.uint32) & 0xFFFF, np.zeros(4096, np.uint32))
+    # max rel error <= 2^-8
+    rel = np.abs(bf16_unpack_np(u) - rnd) / np.maximum(np.abs(rnd), 1e-30)
+    assert float(rel.max()) <= 2.0 ** -8 + 1e-9, float(rel.max())
+    assert KV_BYTES_PER_TOKEN == 2 * KV_BYTES_PER_TOKEN_BF16
+    assert KV_BYTES_PER_BLOCK == 2 * KV_BYTES_PER_BLOCK_BF16
+    assert KV_BYTES_PER_TOKEN_BF16 == 76800 and KV_BYTES_PER_BLOCK_BF16 == 1228800
+    return {"rne_ties_to_even": True, "roundtrip": True, "max_rel_err": float(rel.max()),
+            "kv_token_bytes_fp32": KV_BYTES_PER_TOKEN,
+            "kv_token_bytes_bf16": KV_BYTES_PER_TOKEN_BF16,
+            "kv_block_bytes_bf16": KV_BYTES_PER_BLOCK_BF16,
+            "kv_and_prefix_memory_exactly_2x": True}
+
+
 # --------------------------------------------------------------------------- scheduler
 class ReqState:
     __slots__ = ("idx", "prompt", "T", "G", "slot", "pos", "hit_tokens", "phase", "pending_token",
@@ -790,7 +872,7 @@ def run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_siz
         "cache_hit_frac_prompt": cache_hits / max(1, total_prompt),
         "prefill_tokens_saved_frac": cache_hits / max(1, total_prompt),
         "kv_pool_bytes": eng.kv_pool_bytes,
-        "kv_bytes_per_token": KV_BYTES_PER_TOKEN,
+        "kv_bytes_per_token": eng.kv_bytes_per_token,
         "prefix_cache": ({"MB_end": cstats["MB_end"], "MB_peak": cstats["MB_peak"],
                           "blocks_end": cstats["blocks"][0], "evictions": cstats["evictions"],
                           "ttl_expired": cstats["ttl_expired"], "added_blocks": cstats["added_blocks"],
@@ -821,17 +903,21 @@ def build_bench_prompts(tok, stream, R, P=32):
 
 
 def cmd_selftest(args):
-    eng = SvcEngine()
+    kv_dtype = getattr(args, "kv_dtype", "fp32")
+    eng = SvcEngine(kv_dtype=kv_dtype)
     tok = r9.get_tokenizer()
     stream = wiki_stream(tok)
     prefix48 = chat_prefix_ids(tok)
     assert len(prefix48) == 48, len(prefix48)
     nt = args.threads
     out = {"load_s": eng.load_s, "code_bytes_mb": eng.code_bytes_mb, "nthreads": nt,
-           "kv_bytes_per_token": KV_BYTES_PER_TOKEN, "kv_bytes_per_block": KV_BYTES_PER_BLOCK,
+           "kv_dtype": kv_dtype,
+           "kv_bytes_per_token": eng.kv_bytes_per_token,
+           "kv_bytes_per_block": eng.kv_bytes_per_block,
            "kv_pool_bytes": eng.kv_pool_bytes, "cap": eng.cap}
 
-    # (a) svc prefill offset=0 vs round-9 bitnet_prefill_step (same mode-1 LUT groups)
+    # (a) svc prefill offset=0 vs round-9 bitnet_prefill_step (same mode-1 LUT groups).
+    # fp32: must be bit-exact. bf16: reference is fp32 (round-9), record error + argmax.
     ids64 = [int(x) for x in stream[:64]]
     ref_eng = r9.PrefillEngineC(eng.model, max_S=eng.max_S)
     h_ref, lg_ref = ref_eng.prefill_ids(ids64, threads=nt, do_lm_head=True)
@@ -841,8 +927,16 @@ def cmd_selftest(args):
         "hidden_bit_exact": bool(np.array_equal(h_ref, h_svc)),
         "logits_bit_exact": bool(np.array_equal(lg_ref, lg_svc)),
         "logits_max_abs_diff": float(np.max(np.abs(lg_ref - lg_svc))),
+        "logits_max_rel_diff": float(np.max(np.abs(lg_ref - lg_svc)) / np.max(np.abs(lg_ref))),
+        "hidden_max_abs_diff": float(np.max(np.abs(h_ref - h_svc))),
         "argmax_equal": bool(int(lg_ref.argmax()) == int(lg_svc.argmax())),
     }
+    if kv_dtype == "bf16":
+        # stored KV must be canonical bf16 and idempotent under re-packing
+        blk = eng.extract_block(0, 0)
+        out["a_prefill_offset0_vs_round9"]["kv_stored_dtype"] = str(blk.dtype)
+        out["a_prefill_offset0_vs_round9"]["kv_canonical_bf16"] = bool(
+            blk.dtype == np.uint16 and np.array_equal(bf16_pack_np(bf16_unpack_np(blk)), blk))
     del ref_eng
 
     # (b) chunked prefill (2x64) vs full prefill S=128
@@ -860,7 +954,8 @@ def cmd_selftest(args):
 
     # (c) prefix KV cache reuse: cached suffix prefill + decode bit-exact vs full prefill
     out["c_prefix_cache_bit_exact"] = {}
-    cache = PrefixKVCache(bytes_per_block=KV_BYTES_PER_BLOCK, capacity_blocks=32)
+    bpb = eng.kv_bytes_per_block
+    cache = PrefixKVCache(bytes_per_block=bpb, capacity_blocks=32)
     suffix80 = [int(x) for x in stream[300:380]]
     suffix80b = [int(x) for x in stream[500:580]]
     for P in (16, 32, 48):
@@ -937,7 +1032,7 @@ def cmd_selftest(args):
     for i in range(8):
         prompts[i] = prompts[i][:80]  # keep prompts short for the selftest
         Gs[i] = 8
-    cache2 = PrefixKVCache(bytes_per_block=KV_BYTES_PER_BLOCK, capacity_blocks=32)
+    cache2 = PrefixKVCache(bytes_per_block=bpb, capacity_blocks=32)
     warm_prefix(eng, cache2, prefix48[:32], nt)
     res = run_schedule_svc(eng, prompts, Gs, mode="continuous", batch_cap=8, chunk_size=32,
                            nthreads=nt, cache=cache2)
@@ -965,11 +1060,14 @@ def cmd_selftest(args):
     b1.free()
     out["f_fast_b1_vs_mode1_greedy"] = {"match": m, "all_equal": all(m), "G": 8}
 
-    # (g) prefix cache policy unit test
+    # (g) prefix cache policy unit test + bf16 pack/unpack/memory unit test
     out["g_prefix_cache_unit"] = check_cache_unit()
+    out["h_bf16_unit"] = check_bf16_unit()
+    a = out["a_prefill_offset0_vs_round9"]
+    a_ok = ((a["logits_bit_exact"] and a["hidden_bit_exact"]) if kv_dtype == "fp32"
+            else (a["argmax_equal"] and a.get("kv_canonical_bf16", False)))
     out["all_ok"] = bool(
-        out["a_prefill_offset0_vs_round9"]["logits_bit_exact"]
-        and out["a_prefill_offset0_vs_round9"]["hidden_bit_exact"]
+        a_ok
         and out["b_chunked_2x64_vs_full_128"]["logits_bit_exact"]
         and all(v["logits_bit_exact"] and v["decode_logits_bit_exact_steps5"]
                 and v["greedy_tokens_equal"] for k, v in out["c_prefix_cache_bit_exact"].items()
@@ -999,13 +1097,14 @@ def gen_single_engine_after(eng, prompt, hit, lg_first, G, nthreads, slot, eos=E
 
 def cmd_prefix(args):
     """Prefix cache: bit-exactness + prefill savings for P=16/32/48, R=8/16."""
-    eng = SvcEngine()
+    kv_dtype = getattr(args, "kv_dtype", "fp32")
+    eng = SvcEngine(kv_dtype=kv_dtype)
     tok = r9.get_tokenizer()
     stream = wiki_stream(tok)
     prefix48 = chat_prefix_ids(tok)
     out = {"definition": {
-        "block_tokens": BLOCK, "bytes_per_block": KV_BYTES_PER_BLOCK,
-        "kv_bytes_per_token": KV_BYTES_PER_TOKEN,
+        "block_tokens": BLOCK, "bytes_per_block": eng.kv_bytes_per_block,
+        "kv_bytes_per_token": eng.kv_bytes_per_token, "kv_dtype": kv_dtype,
         "prompt": "prefix P tokens (ChatML system template prefix) + 32 WikiText tokens suffix",
         "cold": "request 0: full prompt prefill, store all full blocks (incl. prefix)",
         "warm": "requests 1..R-1: lookup -> copy prefix blocks into slot KV -> prefill suffix only",
@@ -1019,7 +1118,7 @@ def cmd_prefix(args):
             for i in range(16):
                 prompts.append(list(prefix48[:P]) + [int(x) for x in stream[off:off + 32]])
                 off += 53
-            cache = PrefixKVCache(bytes_per_block=KV_BYTES_PER_BLOCK, capacity_blocks=64)
+            cache = PrefixKVCache(bytes_per_block=eng.kv_bytes_per_block, capacity_blocks=64)
             rows = []
             # reference full prefill (no cache) + warm cached path, interleaved per request
             for i, pr in enumerate(prompts):
@@ -1080,7 +1179,8 @@ def cmd_prefix(args):
 
 
 def cmd_bench(args):
-    eng = SvcEngine()
+    kv_dtype = getattr(args, "kv_dtype", "fp32")
+    eng = SvcEngine(kv_dtype=kv_dtype)
     tok = r9.get_tokenizer()
     stream = wiki_stream(tok)
     out = {"definition": {
@@ -1095,12 +1195,13 @@ def cmd_bench(args):
                  "pre-warmed before the run with the 32-token ChatML prefix (2 blocks = 4.9 MB, "
                  "server-startup prefill of the system prompt, not counted in makespan); "
                  "cache=off runs prefill the prefix in every request"},
+        "kv_dtype": kv_dtype,
         "runs": {}, "runs_order": [], "b1_single": {}}
 
     prefix32 = chat_prefix_ids(tok)[:32]
 
     def run_one(name, prompts, Gs, mode, nt, use_cache, chunk=64, cap_cache=64):
-        cache = PrefixKVCache(bytes_per_block=KV_BYTES_PER_BLOCK, capacity_blocks=cap_cache) if use_cache else None
+        cache = PrefixKVCache(bytes_per_block=eng.kv_bytes_per_block, capacity_blocks=cap_cache) if use_cache else None
         if cache is not None:
             warm_prefix(eng, cache, prefix32, nt)
         ls = LoadSampler(0.2)
@@ -1175,14 +1276,15 @@ def cmd_bench(args):
         log(f"[bench] B1 single t{nt}: makespan={makespan:.2f}s gen/s={rec['throughput_gen_tok_s']:.2f} "
             f"lat p50={rec['latency_ms_p50']:.0f}ms")
     out["kv_pool_bytes"] = eng.kv_pool_bytes
-    out["kv_bytes_per_token"] = KV_BYTES_PER_TOKEN
+    out["kv_bytes_per_token"] = eng.kv_bytes_per_token
     merge_results({"bench": out})
 
 
 def cmd_bench_t12(args):
     """Repeat the 12-thread bench configs (host load spiked during the first pass) and the
     B=1 baselines with TTFT; 2 interleaved reps per config (A,B / B,A), all reps stored."""
-    eng = SvcEngine()
+    kv_dtype = getattr(args, "kv_dtype", "fp32")
+    eng = SvcEngine(kv_dtype=kv_dtype)
     tok = r9.get_tokenizer()
     stream = wiki_stream(tok)
     res = read_json(OUT)
@@ -1192,7 +1294,7 @@ def cmd_bench_t12(args):
     reps = int(args.reps)
 
     def do(name, prompts, Gs, mode, use_cache):
-        cache = PrefixKVCache(bytes_per_block=KV_BYTES_PER_BLOCK, capacity_blocks=64) if use_cache else None
+        cache = PrefixKVCache(bytes_per_block=eng.kv_bytes_per_block, capacity_blocks=64) if use_cache else None
         if cache is not None:
             warm_prefix(eng, cache, prefix32, nt)
         ls = LoadSampler(0.2)
@@ -1297,7 +1399,8 @@ def cmd_bench_fix(args):
     cached R=8 at 12 threads (2 modes) and the B=1 single-stream baselines (6/12 threads).
     Each attempt waits for an idle host (LoadSampler < 38% with no work of ours) and is
     accepted only if the in-run load stays under the clean threshold."""
-    eng = SvcEngine()
+    kv_dtype = getattr(args, "kv_dtype", "fp32")
+    eng = SvcEngine(kv_dtype=kv_dtype)
     tok = r9.get_tokenizer()
     stream = wiki_stream(tok)
     res = read_json(OUT)
@@ -1313,7 +1416,7 @@ def cmd_bench_fix(args):
                 attempts.append({"aborted": "host never quiet"})
                 break
             if kind == "sched":
-                cache = PrefixKVCache(bytes_per_block=KV_BYTES_PER_BLOCK, capacity_blocks=64)
+                cache = PrefixKVCache(bytes_per_block=eng.kv_bytes_per_block, capacity_blocks=64)
                 warm_prefix(eng, cache, prefix32, 12)
                 prompts, Gs = bench_ps[8]
                 ls = LoadSampler(0.2)
@@ -1393,7 +1496,8 @@ def cmd_bench_b1(args):
     """B=1 single-stream baselines (R=8, sequential, no cache): the spin pool keeps CPUs busy
     by design, so host-load filtering is not applicable; run interleaved reps for t=6/12 and
     report the median-makespan rep (all attempts stored)."""
-    eng = SvcEngine()
+    kv_dtype = getattr(args, "kv_dtype", "fp32")
+    eng = SvcEngine(kv_dtype=kv_dtype)
     tok = r9.get_tokenizer()
     stream = wiki_stream(tok)
     prompts, Gs = build_bench_prompts(tok, stream, 8, P=32)
@@ -1497,6 +1601,8 @@ def main():
                                     "merge", "all", "build"])
     ap.add_argument("--threads", type=int, default=12)
     ap.add_argument("--reps", type=int, default=2)
+    ap.add_argument("--kv-dtype", choices=list(KV_DTYPES), default="fp32",
+                    help="KV cache dtype: fp32 (default, bit-exact legacy) or bf16 (2x less KV memory)")
     args = ap.parse_args()
     if args.cmd == "build":
         log(build_service_dll(force=True))
