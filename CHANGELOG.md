@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.2 — 30.12.2026
+
+Патч-релиз: границы KV-контекста и неблокирующий 503.
+
+- **Границы `cap`/`pos`:** `SvcEngine(cap=...)` проверяет `1..MAX_POS` (4096), а `B1FastStream.decode_step` — `pos` в пределах `MAX_POS` (`bf5dd39`), чтобы прямой API не выходил за таблицы RoPE.
+- **Контракт сервиса:** `SvcEngine.copy_blocks_in(slot, payloads)` отклоняет не-`list`/`tuple` (включая `None`) явным `ValueError` до `len()`/индексации и записи в KV; остальные проверки сохранены.
+- **HTTP-сервер:** при исчерпании `--max-connections` `process_request` не блокирует accept-loop чтением запроса клиента: сокет попадает в ограниченную очередь (64) и обрабатывается одним daemon reject-worker (503 JSON `too many connections`, `Connection: close`, таймаут 0.2 с, до 64 КиБ); при переполнении очереди сокет закрывается; `server_close()` останавливает воркер и закрывает остаток очереди.
+- **Документация и версия:** синхронизированы версия `0.1.2` (пакет, сервер, CI/wheel) и описание reject-worker в `server/README.md`/`server/BATCHED.md`.
+
 ## v0.1.1 — 30.12.2026
 
 Аудит-hardening, батчевый HTTP-сервер и исправление bf16 B=1 decode.

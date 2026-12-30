@@ -107,6 +107,10 @@ def test_svc_engine_copy_blocks_in_validation():
     bad_shape = np.zeros((eng.nl, 2, sv.BLOCK, sv.KV_ROW + 1), dtype=np.float32)
     bad_dtype = np.zeros((eng.nl, 2, sv.BLOCK, sv.KV_ROW), dtype=np.uint16)
     with pytest.raises(ValueError):
+        eng.copy_blocks_in(0, None)
+    with pytest.raises(ValueError):
+        eng.copy_blocks_in(0, object())
+    with pytest.raises(ValueError):
         eng.copy_blocks_in(0, [None])
     with pytest.raises(ValueError):
         eng.copy_blocks_in(0, [bad_shape])

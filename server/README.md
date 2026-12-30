@@ -39,7 +39,7 @@ python server\http_server.py --host 127.0.0.1 --port 8000 --threads 6
 Открыт без API-ключа, `Content-Type` и `Host`/`Origin`-фильтра.
 
 ```json
-{"status": "ok", "model": "bitnet-2b4t", "threads": 6, "version": "0.1.1"}
+{"status": "ok", "model": "bitnet-2b4t", "threads": 6, "version": "0.1.2"}
 ```
 
 ### `POST /generate`
@@ -126,7 +126,7 @@ data: {"text": " Paris. Paris is a city...", "token_ids": [12366, 13, ...], "pro
 | `413` | `Content-Length` > 1 МиБ | `{"error": "..."}` |
 | `415` | нет или неверный `Content-Type` (`application/json` обязателен) | `{"error": "..."}` |
 | `500` | ошибка модели/рантайма (например, промпт длиннее `MAX_POS`) | `{"error": "Type: message"}` |
-| `503` | превышен `--max-connections` (JSON отправляется до создания потока, соединение закрывается) | `{"error": "too many connections"}` |
+| `503` | превышен `--max-connections`: сокет обрабатывает reject-worker без создания потока (соединение закрывается) | `{"error": "too many connections"}` |
 
 Ошибки заголовков (`401`/`403`/`415`) возвращаются до чтения тела с `close_connection=True`
 и заголовком `Connection: close` — keep-alive после них не используется; следующий запрос
@@ -216,8 +216,11 @@ with post({'prompt': 'Once upon a time', 'max_new_tokens': 32, 'stream': True}) 
   с TLS, аутентификацией, лимитами и, при необходимости, буферизацией SSE отключённой
   (`proxy_buffering off`).
 - **Лимит тела 1 МиБ**, таймаут сокета 30 с и лимит одновременных соединений
-  `--max-connections` (по умолчанию 64); при исчерпании — `503` JSON сразу из
-  `process_request`, без создания потока. Семафор освобождается после завершения потока.
+  `--max-connections` (по умолчанию 64); при исчерпании `process_request` кладёт сокет
+  в ограниченную очередь (64) и сразу возвращается — accept-loop не блокируется. `503`
+  JSON `too many connections` (`Connection: close`) отправляет фоновый daemon
+  reject-worker без создания потока на запрос; при переполнении очереди сокет
+  закрывается. Семафор освобождается после завершения потока.
   Стрим без `Content-Length` держит соединение до `done`/`error`; при обрыве клиента
   генерация останавливается на ближайшем токене (до этого момента блокировка занята).
 - **Нет отмены по таймауту генерации и нет очереди с приоритетами/лимитом ожидающих.**

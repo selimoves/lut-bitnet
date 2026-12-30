@@ -361,6 +361,9 @@ class SvcEngine:
         return self.logits[:B].copy() if do_lm_head else None
 
     def copy_blocks_in(self, slot, payloads):
+        if not isinstance(payloads, (list, tuple)):
+            raise ValueError(
+                f"payloads must be a list or tuple of block arrays, got {type(payloads).__name__}")
         if not (0 <= int(slot) < self.max_slots):
             raise ValueError(f"slot must be in 0..{self.max_slots - 1}, got {slot!r}")
         if len(payloads) * BLOCK > self.cap:

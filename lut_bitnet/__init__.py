@@ -25,7 +25,7 @@ __all__ = [
     'build_cache', 'benchmark', 'run_selftest', 'find_dll', 'mem_info', 'rope_tables',
     'HIDDEN', 'INTER', 'N_LAYERS', 'N_HEADS', 'N_KV', 'HEAD_DIM', 'VOCAB', 'EPS', 'BOS', 'EOS',
 ]
-__version__ = '0.1.1'
+__version__ = '0.1.2'
 
 
 def benchmark(*args, **kwargs):

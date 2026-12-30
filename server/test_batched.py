@@ -22,6 +22,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from server import batched_server as bs  # noqa: E402
+from server import http_server as hs  # noqa: E402
 from server.test_http import _model_available, http_req, post_json  # noqa: E402
 
 
@@ -263,6 +264,38 @@ def test_max_connections_1_second_gets_503():
         assert out1 and out1[0][0] == 200
         st, _, _ = http_req(base, 'GET', '/health')
         assert st == 200
+
+
+def test_reject_queue_nonblocking():
+    httpd = hs.BoundedThreadingHTTPServer(('127.0.0.1', 0), hs.Handler, max_connections=1)
+    started, release = threading.Event(), threading.Event()
+    orig_reject = httpd._reject_connection
+
+    def slow_reject(sock):
+        started.set()
+        release.wait(2.0)
+
+    httpd._reject_connection = slow_reject
+    socks = [socket.socketpair(), socket.socketpair()]
+    try:
+        httpd._conn_sem.acquire()
+        t0 = time.perf_counter()
+        httpd.process_request(socks[0][0], ('127.0.0.1', 0))
+        assert time.perf_counter() - t0 < 0.1
+        assert started.wait(1.0)
+        t0 = time.perf_counter()
+        httpd.process_request(socks[1][0], ('127.0.0.1', 0))
+        assert time.perf_counter() - t0 < 0.1
+    finally:
+        release.set()
+        httpd.server_close()
+        httpd._reject_connection = orig_reject
+        for a, b in socks:
+            for s in (a, b):
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
 
 def test_queue_timeout_503_worker_survives():

@@ -105,7 +105,7 @@ python server\batched_server.py --host 127.0.0.1 --port 8000 --threads 6 ^
 
 ```json
 {"status": "ok", "batched": true, "threads": 6, "model": "bitnet-2b4t",
- "version": "0.1.1", "queue": 0, "busy_batch": 0}
+ "version": "0.1.2", "queue": 0, "busy_batch": 0}
 ```
 
 `queue` — число ожидающих запросов в очереди; `busy_batch` — размер батча, который
@@ -179,7 +179,7 @@ application/json` иначе `415`; `Host` в `--allow-host` иначе `403`; `
 | `413` | `Content-Length` > 1 МиБ | `{"error": "..."}` |
 | `415` | нет или неверный `Content-Type` (`application/json` обязателен) | `{"error": "..."}` |
 | `500` | ошибка планировщика/движка в батче (всем запросам батча) | `{"error": "Type: message"}` |
-| `503` | очередь заполнена (`--max-queue`) — с `Retry-After: 1`; истёк `--queue-timeout-ms` (`"queue wait timeout exceeded"`); превышен `--max-connections` (`"too many connections"`, до создания потока); или сервер останавливается | `{"error": "..."}` |
+| `503` | очередь заполнена (`--max-queue`) — с `Retry-After: 1`; истёк `--queue-timeout-ms` (`"queue wait timeout exceeded"`); превышен `--max-connections` (`"too many connections"`, reject-worker без создания потока); или сервер останавливается | `{"error": "..."}` |
 
 ### Потоковый режим (SSE, real-time)
 
@@ -264,9 +264,11 @@ for line in r.fp:
 - SSE-события идут только в одном направлении (HTTP keep-alive не используется,
   `Connection: close`). TLS нет; `--api-key`/`LUT_BITNET_API_KEY` защищает
   `/generate`, `/health` открыт. `--max-connections` (по умолчанию 64) ограничивает
-  одновременные соединения; сверх лимита `process_request` до создания потока сразу
-  отвечает `503` JSON и закрывает соединение, семафор освобождается после завершения
-  потока.
+  одновременные соединения; сверх лимита `process_request` кладёт сокет в ограниченную
+  очередь (64) и сразу возвращается — accept-loop не блокируется. `503` JSON
+  `too many connections` (`Connection: close`) отправляет фоновый daemon reject-worker
+  без создания потока на запрос; при переполнении очереди сокет закрывается без потока.
+  Семафор освобождается после завершения потока.
 
 Замеры стрима (локально Windows 11, Ryzen 5 5500U, fp32 KV, `--threads 6 --batch-size 8
 --max-wait-ms 250`, 8 одновременных запросов, `G=12`, 96 токенов; время клиента):

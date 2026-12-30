@@ -1,4 +1,4 @@
-# Установка lut-bitnet v0.1.1
+# Установка lut-bitnet v0.1.2
 
 ## Требования
 
@@ -33,7 +33,7 @@ python build.py                      # C-ядро -> build/bitnet_lut.{dll,so}
 
 ```bash
 python -m pip wheel . --no-deps -w dist
-python -m pip install dist/lut_bitnet-0.1.1-py3-none-any.whl
+python -m pip install dist/lut_bitnet-0.1.2-py3-none-any.whl
 ```
 
 В wheel нет `build.py`, а `build/` не попадает в `site-packages`, поэтому библиотеку

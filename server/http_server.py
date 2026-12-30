@@ -1,7 +1,7 @@
 """Minimal single-worker HTTP server for lut-bitnet (stdlib only).
 
 Endpoints:
-  GET  /health   -> {"status":"ok","model":"bitnet-2b4t","threads":6,"version":"0.1.1"}
+  GET  /health   -> {"status":"ok","model":"bitnet-2b4t","threads":6,"version":"0.1.2"}
   POST /generate -> JSON body {"prompt": str, "max_new_tokens": int = 32,
                                "stream": bool = false, "add_bos": bool = true}
        stream=false: JSON stats + text/token_ids
@@ -20,6 +20,7 @@ import argparse
 import hmac
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -176,48 +177,101 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, addr, handler, max_connections=64):
         self.max_connections = max(1, int(max_connections))
         self._conn_sem = threading.BoundedSemaphore(self.max_connections)
+        self._reject_q = queue.Queue(maxsize=64)
+        self._reject_stop = threading.Event()
+        self._reject_closed = False
+        self._reject_thread = threading.Thread(
+            target=self._reject_loop, name='reject-worker', daemon=True)
         super().__init__(addr, handler)
+        self._reject_thread.start()
 
     def process_request(self, request, client_address):
         if not self._conn_sem.acquire(blocking=False):
-            body = json.dumps({'error': 'too many connections'}).encode('utf-8')
+            # Hand the socket to the reject worker; never block the accept loop.
             try:
-                # Read the request first: sending 503 before the client writes can
-                # race a RST on Windows and lose the response. Bound time/bytes in
-                # the accept loop.
-                request.settimeout(0.2)
-                data = b''
-                need = None
-                while len(data) < 65536:
-                    chunk = request.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
-                    if b'\r\n\r\n' in data:
-                        head, rest = data.split(b'\r\n\r\n', 1)
-                        for line in head.split(b'\r\n')[1:]:
-                            if line.lower().startswith(b'content-length:'):
-                                try:
-                                    need = int(line.split(b':', 1)[1].strip())
-                                except ValueError:
-                                    need = 0
-                                break
-                        if need is None or len(rest) >= need:
-                            break
-                request.sendall(
-                    b'HTTP/1.1 503 Service Unavailable\r\n'
-                    b'Content-Type: application/json; charset=utf-8\r\n'
-                    b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n'
-                    b'Connection: close\r\n\r\n' + body)
-            except OSError:
-                pass
-            self.shutdown_request(request)
+                self._reject_q.put_nowait(request)
+            except queue.Full:
+                self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except Exception:
             self._conn_sem.release()
             raise
+
+    def _reject_connection(self, request):
+        body = json.dumps({'error': 'too many connections'}).encode('utf-8')
+        try:
+            # Read the request first: sending 503 before the client writes can
+            # race a RST on Windows and lose the response. Bound time/bytes.
+            request.settimeout(0.2)
+            data = b''
+            need = None
+            while len(data) < 65536:
+                chunk = request.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+                if b'\r\n\r\n' in data:
+                    head, rest = data.split(b'\r\n\r\n', 1)
+                    for line in head.split(b'\r\n')[1:]:
+                        if line.lower().startswith(b'content-length:'):
+                            try:
+                                need = int(line.split(b':', 1)[1].strip())
+                            except ValueError:
+                                need = 0
+                            break
+                    if need is None or len(rest) >= need:
+                        break
+            request.sendall(
+                b'HTTP/1.1 503 Service Unavailable\r\n'
+                b'Content-Type: application/json; charset=utf-8\r\n'
+                b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n'
+                b'Connection: close\r\n\r\n' + body)
+        except OSError:
+            pass
+
+    def _reject_loop(self):
+        while not self._reject_stop.is_set():
+            req = self._reject_q.get()
+            if req is None:
+                break
+            try:
+                self._reject_connection(req)
+            except Exception:
+                pass
+            finally:
+                try:
+                    self.shutdown_request(req)
+                except Exception:
+                    pass
+
+    def _drain_reject_q(self):
+        while True:
+            try:
+                req = self._reject_q.get_nowait()
+            except queue.Empty:
+                return
+            if req is None:
+                continue
+            try:
+                self.shutdown_request(req)
+            except Exception:
+                pass
+
+    def server_close(self):
+        if self._reject_closed:
+            return
+        self._reject_stop.set()
+        self._drain_reject_q()
+        try:
+            self._reject_q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._reject_thread.join(timeout=1.0)
+        self._drain_reject_q()
+        self._reject_closed = True
+        super().server_close()
 
     def process_request_thread(self, request, client_address):
         try:
